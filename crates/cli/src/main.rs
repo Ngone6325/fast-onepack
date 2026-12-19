@@ -1,14 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use fast_onepack_analyzer::{
     AnalyzeRequest, PythonModuleFile, QtTrimOptions, analyze_project, compute_stdlib_closure,
+    native::{list_vcredist_deps, max_glibc_version},
 };
 use fast_onepack_archive::{
     ArchiveReader, Codec, EntryKind, EntrypointKind, InputEntry, InputSource, Manifest, PackMode,
@@ -237,6 +238,12 @@ struct BuildArgs {
     /// Extract `*.dist-info/` and `tzdata/` files to disk instead of packing them as virtual in-memory archive entries.
     #[arg(long)]
     no_virtual_data: bool,
+    /// Do not auto-bundle missing VC++ redistributable DLLs (e.g. `msvcp140*.dll`) on Windows targets.
+    #[arg(long)]
+    no_bundle_vcredist: bool,
+    /// Run a post-build self-check by executing the built binary with `FAST_ONEPACK_VERIFY=1` against a temp cache.
+    #[arg(long)]
+    verify: bool,
     /// Zstd compression level (1..=19) for runtime/native/data entries [default: 3].
     #[arg(long)]
     zstd_level: Option<i32>,
@@ -658,6 +665,34 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         extra_data_paths.insert(item.rel_path.clone());
     }
 
+    let vcredist_resolution = if is_windows {
+        let mut required = BTreeSet::new();
+        for asset in analysis.assets.iter().filter(|a| a.is_native) {
+            required.extend(list_vcredist_deps(&asset.source_path));
+        }
+        let present = collect_present_dll_names(&runtime.root_dir, &analysis.assets, &extra_data);
+        let sys32 = if target == host {
+            windows_system32_dir()
+        } else {
+            None
+        };
+        resolve_vcredist_fallbacks(
+            &required,
+            &present,
+            &analysis.site_dirs,
+            sys32.as_deref(),
+            args.bundle_vcredist,
+        )
+    } else {
+        VcredistResolution::default()
+    };
+
+    let max_glibc = if target.contains("linux") {
+        scan_max_glibc_version(&analysis.assets)
+    } else {
+        None
+    };
+
     let mut virtual_count = 0usize;
     let mut disk_data_count = extra_data.len();
 
@@ -686,6 +721,18 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
                     codec_hint: Codec::Zstd,
                     source: InputSource::File(asset.source_path.clone()),
                     executable: asset.executable && !is_virtual,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                });
+            }
+            for (dll_name, src_path) in &vcredist_resolution.bundled {
+                inputs.push(InputEntry {
+                    path: dll_name.clone(),
+                    kind: EntryKind::Native,
+                    codec_hint: Codec::Zstd,
+                    source: InputSource::File(src_path.clone()),
+                    executable: false,
                     module_name: None,
                     is_package: false,
                     rel_py_path: None,
@@ -764,6 +811,13 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
                     let _ = fast_onepack_archive::set_executable_bit(&dst);
                 }
             }
+            for (dll_name, src_path) in &vcredist_resolution.bundled {
+                let dst = site_dir.join(dll_name);
+                if let Some(p) = dst.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(src_path, &dst)?;
+            }
             for item in &extra_data {
                 let dst = site_dir.join(item.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
                 if let Some(p) = dst.parent() {
@@ -818,7 +872,8 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
     let d_total = t_total.elapsed();
 
     let output_bytes = path_size_bytes(&final_output);
-    let native_count = analysis.assets.iter().filter(|a| a.is_native).count();
+    let native_count =
+        analysis.assets.iter().filter(|a| a.is_native).count() + vcredist_resolution.bundled.len();
 
     println!("fast-onepack build succeeded!");
     println!(
@@ -870,6 +925,25 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             analysis.qt_pruned_summary.join("; ")
         );
     }
+    if !vcredist_resolution.bundled.is_empty() {
+        let names: Vec<&str> = vcredist_resolution
+            .bundled
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        println!("  vcredist        : bundled {}", names.join(", "));
+    } else if !args.bundle_vcredist && !vcredist_resolution.missing.is_empty() {
+        println!(
+            "  vcredist        : skipped (--no-bundle-vcredist; missing {})",
+            vcredist_resolution.missing.join(", ")
+        );
+    }
+    if let Some((ver, ref owner)) = max_glibc {
+        println!(
+            "  glibc max       : {} ({owner})",
+            format_glibc_version(ver)
+        );
+    }
     println!(
         "  timings         : runtime={:.2}s analyze={:.2}s compile={:.2}s pack={:.2}s total={:.2}s",
         d_rt.as_secs_f64(),
@@ -878,6 +952,20 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         d_pack.as_secs_f64(),
         d_total.as_secs_f64()
     );
+    if args.bundle_vcredist && !vcredist_resolution.missing.is_empty() {
+        eprintln!(
+            "[fast-onepack] warning: missing VC++ redistributable DLL(s) for target {target}: {} (install VC++ 2015-2022 Redistributable on target hosts or copy DLLs beside the app)",
+            vcredist_resolution.missing.join(", ")
+        );
+    }
+    if let Some((ver, ref owner)) = max_glibc
+        && ver > GLIBC_WARN_BASELINE
+    {
+        eprintln!(
+            "[fast-onepack] warning: {owner} requires {} (> GLIBC_2.28); binary may not run on older Linux distros (RHEL 8/CentOS 8/Debian 10=2.28, Debian 11=2.31, Ubuntu 22.04=2.35, Ubuntu 24.04=2.39)",
+            format_glibc_version(ver)
+        );
+    }
     if !analysis.unresolved_native_deps.is_empty() {
         let preview: Vec<String> = analysis
             .unresolved_native_deps
@@ -892,7 +980,295 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         );
     }
 
+    if args.verify {
+        if target != host {
+            eprintln!(
+                "[fast-onepack] note: skipping --verify for cross-target build ({target} on {host})"
+            );
+        } else {
+            let verify_exe = match (make_macos_bundle, pack_mode) {
+                (true, _) => target_out_dir.join(&exe_name),
+                (false, PackMode::Onefile) => final_output.clone(),
+                (false, PackMode::Onedir) => final_output.join(&exe_name),
+            };
+            verify_built_executable(&verify_exe)?;
+            println!("[fast-onepack] verify passed");
+        }
+    }
+
     Ok(())
+}
+
+const GLIBC_WARN_BASELINE: (u32, u32, u32) = (2, 28, 0);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct VcredistResolution {
+    bundled: Vec<(String, PathBuf)>,
+    missing: Vec<String>,
+}
+
+fn lower_basename(rel_or_name: &str) -> Option<String> {
+    let norm = rel_or_name.replace('\\', "/");
+    norm.rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn collect_present_dll_names(
+    runtime_root: &Path,
+    assets: &[fast_onepack_analyzer::SiteAssetFile],
+    extra_data: &[AddDataItem],
+) -> BTreeSet<String> {
+    let mut present = BTreeSet::new();
+    for dir in [runtime_root.to_path_buf(), runtime_root.join("DLLs")] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_file())
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    present.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    for asset in assets {
+        if let Some(name) = lower_basename(&asset.rel_path) {
+            present.insert(name);
+        }
+    }
+    for item in extra_data {
+        if let Some(name) = lower_basename(&item.rel_path) {
+            present.insert(name);
+        }
+    }
+    present
+}
+
+#[cfg(windows)]
+fn windows_system32_dir() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys32 = root.join("System32");
+    sys32.is_dir().then_some(sys32)
+}
+
+#[cfg(not(windows))]
+fn windows_system32_dir() -> Option<PathBuf> {
+    None
+}
+
+fn resolve_vcredist_fallbacks(
+    required_dlls: &BTreeSet<String>,
+    present_dlls: &BTreeSet<String>,
+    search_dirs: &[PathBuf],
+    system_dir: Option<&Path>,
+    bundle_enabled: bool,
+) -> VcredistResolution {
+    let mut result = VcredistResolution::default();
+    let mut queue: VecDeque<String> = required_dlls
+        .iter()
+        .map(|d| d.to_ascii_lowercase())
+        .collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    if !bundle_enabled {
+        for dll in queue {
+            if !present_dlls.contains(&dll) && seen.insert(dll.clone()) {
+                result.missing.push(dll);
+            }
+        }
+        result.missing.sort();
+        return result;
+    }
+
+    let mut indexed_search: Option<BTreeMap<String, PathBuf>> = None;
+    let mut bundled_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut missing_set: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(dll) = queue.pop_front() {
+        if !seen.insert(dll.clone()) || present_dlls.contains(&dll) {
+            continue;
+        }
+        let search_index = indexed_search.get_or_insert_with(|| {
+            let mut map = BTreeMap::new();
+            for dir in search_dirs {
+                for entry in walkdir::WalkDir::new(dir)
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    if let Some(name) = entry.file_name().to_str() {
+                        let lower = name.to_ascii_lowercase();
+                        if fast_onepack_analyzer::native::is_vcredist_dll(&lower) {
+                            map.entry(lower)
+                                .or_insert_with(|| entry.path().to_path_buf());
+                        }
+                    }
+                }
+            }
+            map
+        });
+
+        let found = search_index.get(&dll).cloned().or_else(|| {
+            system_dir.and_then(|dir| {
+                let candidate = dir.join(&dll);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        if entry.file_type().is_ok_and(|t| t.is_file())
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&dll))
+                        {
+                            return Some(entry.path());
+                        }
+                    }
+                }
+                None
+            })
+        });
+
+        if let Some(src_path) = found {
+            for transitive in list_vcredist_deps(&src_path) {
+                if !seen.contains(&transitive) && !present_dlls.contains(&transitive) {
+                    queue.push_back(transitive);
+                }
+            }
+            bundled_map.insert(dll, src_path);
+        } else {
+            missing_set.insert(dll);
+        }
+    }
+
+    result.bundled = bundled_map.into_iter().collect();
+    result.missing = missing_set.into_iter().collect();
+    result
+}
+
+fn format_glibc_version(v: (u32, u32, u32)) -> String {
+    if v.2 == 0 {
+        format!("GLIBC_{}.{}", v.0, v.1)
+    } else {
+        format!("GLIBC_{}.{}.{}", v.0, v.1, v.2)
+    }
+}
+
+fn scan_max_glibc_version(
+    assets: &[fast_onepack_analyzer::SiteAssetFile],
+) -> Option<((u32, u32, u32), String)> {
+    let mut best: Option<((u32, u32, u32), String)> = None;
+    for asset in assets.iter().filter(|a| a.is_native) {
+        if let Some(ver) = max_glibc_version(&asset.source_path) {
+            let replace = match &best {
+                None => true,
+                Some((cur, cur_owner)) => {
+                    ver > *cur || (ver == *cur && asset.rel_path < *cur_owner)
+                }
+            };
+            if replace {
+                best = Some((ver, asset.rel_path.clone()));
+            }
+        }
+    }
+    best
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn verify_built_executable(exe_path: &Path) -> Result<()> {
+    let cache_dir = std::env::temp_dir().join(format!(
+        "fast-onepack-verify-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&cache_dir)
+        .with_context(|| format!("failed to create temp verify cache {}", cache_dir.display()))?;
+    let _guard = TempDirGuard(cache_dir.clone());
+
+    let mut child = Command::new(exe_path)
+        .env("FAST_ONEPACK_VERIFY", "1")
+        .env("FAST_ONEPACK_CACHE_DIR", &cache_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn {} for --verify", exe_path.display()))?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed waiting for --verify process")?
+        {
+            break Some(status);
+        }
+        if start.elapsed() >= VERIFY_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+
+    match status {
+        Some(s) if s.success() => Ok(()),
+        Some(s) => bail!(
+            "--verify failed with {s} for {}\nstdout:\n{}\nstderr:\n{}",
+            exe_path.display(),
+            stdout.trim_end(),
+            stderr.trim_end()
+        ),
+        None => bail!(
+            "--verify timed out after {}s for {}\nstdout:\n{}\nstderr:\n{}",
+            VERIFY_TIMEOUT.as_secs(),
+            exe_path.display(),
+            stdout.trim_end(),
+            stderr.trim_end()
+        ),
+    }
 }
 
 fn compile_modules_batch(python_exe: &Path, modules: &[PythonModuleFile]) -> Result<Vec<Vec<u8>>> {
@@ -1432,5 +1808,72 @@ mod tests {
         assert!(!is_virtual_data_asset("tzdata_extra/file.txt", false));
         assert!(!is_virtual_data_asset("pkg/sub.dist-info/METADATA", false));
         assert!(!is_virtual_data_asset("tzdata", false));
+    }
+
+    #[test]
+    fn resolve_vcredist_fallbacks_skips_present_picks_missing_and_respects_flag() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-cli-vcredist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let site_dir = tmp.join("site-packages");
+        let libs_dir = site_dir.join("numpy.libs");
+        let sys_dir = tmp.join("System32");
+        fs::create_dir_all(&libs_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        let msvcp = libs_dir.join("msvcp140.dll");
+        let concrt = sys_dir.join("concrt140.dll");
+        fs::write(&msvcp, b"fake").unwrap();
+        fs::write(&concrt, b"fake").unwrap();
+
+        let required = BTreeSet::from([
+            "vcruntime140.dll".to_string(),
+            "msvcp140.dll".to_string(),
+            "concrt140.dll".to_string(),
+            "msvcp140_2.dll".to_string(),
+        ]);
+        let present = BTreeSet::from(["vcruntime140.dll".to_string()]);
+
+        let res = resolve_vcredist_fallbacks(
+            &required,
+            &present,
+            std::slice::from_ref(&site_dir),
+            Some(&sys_dir),
+            true,
+        );
+        assert_eq!(
+            res.bundled,
+            vec![
+                ("concrt140.dll".to_string(), concrt),
+                ("msvcp140.dll".to_string(), msvcp),
+            ]
+        );
+        assert_eq!(res.missing, vec!["msvcp140_2.dll".to_string()]);
+
+        let disabled = resolve_vcredist_fallbacks(
+            &required,
+            &present,
+            std::slice::from_ref(&site_dir),
+            Some(&sys_dir),
+            false,
+        );
+        assert!(disabled.bundled.is_empty());
+        assert_eq!(
+            disabled.missing,
+            vec![
+                "concrt140.dll".to_string(),
+                "msvcp140.dll".to_string(),
+                "msvcp140_2.dll".to_string(),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_glibc_version_omits_zero_patch() {
+        assert_eq!(format_glibc_version((2, 17, 0)), "GLIBC_2.17");
+        assert_eq!(format_glibc_version((2, 28, 0)), "GLIBC_2.28");
+        assert_eq!(format_glibc_version((2, 3, 4)), "GLIBC_2.3.4");
     }
 }

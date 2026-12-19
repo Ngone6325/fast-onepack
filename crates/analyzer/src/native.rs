@@ -3,6 +3,91 @@ use std::path::Path;
 
 use goblin::Object;
 
+const VCREDIST_DLLS: &[&str] = &[
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "msvcp140_codecvt_ids.dll",
+    "concrt140.dll",
+];
+
+/// Return true if `name` matches one of the known MSVC++ 2015-2022 redistributable DLLs.
+pub fn is_vcredist_dll(name: &str) -> bool {
+    VCREDIST_DLLS
+        .iter()
+        .any(|dll| dll.eq_ignore_ascii_case(name))
+}
+
+/// Inspect a PE binary and return sorted unique lowercase direct VC++ redistributable DLL imports.
+pub fn list_vcredist_deps(path: &Path) -> Vec<String> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(Object::PE(pe)) = Object::parse(&bytes) else {
+        return Vec::new();
+    };
+    let mut deps: Vec<String> = pe
+        .libraries
+        .into_iter()
+        .filter(|lib| is_vcredist_dll(lib))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
+/// Parse a GNU symbol version tag like `GLIBC_2.17` or `GLIBC_2.3.4` into `(major, minor, patch)`.
+/// Returns `None` for non-glibc tags (`GLIBCXX_3.4.30`, `CXXABI_1.3`, etc.) or `GLIBC_PRIVATE`.
+pub fn parse_glibc_version_tag(tag: &str) -> Option<(u32, u32, u32)> {
+    let rest = tag.strip_prefix("GLIBC_")?;
+    let mut parts = rest.split('.');
+    let major = parse_ascii_u32(parts.next()?)?;
+    let minor = parse_ascii_u32(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(p) => parse_ascii_u32(p)?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_ascii_u32(part: &str) -> Option<u32> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// Return the highest `GLIBC_X.Y(.Z)` version required in an ELF binary's `SHT_GNU_VERNEED` table.
+pub fn max_glibc_version_from_bytes(bytes: &[u8]) -> Option<(u32, u32, u32)> {
+    let Ok(Object::Elf(elf)) = Object::parse(bytes) else {
+        return None;
+    };
+    let verneed = elf.verneed?;
+    let mut max_ver: Option<(u32, u32, u32)> = None;
+    for need_file in verneed.iter() {
+        for need_ver in need_file.iter() {
+            if let Some(name) = elf.dynstrtab.get_at(need_ver.vna_name)
+                && let Some(ver) = parse_glibc_version_tag(name)
+            {
+                max_ver = Some(max_ver.map_or(ver, |cur| cur.max(ver)));
+            }
+        }
+    }
+    max_ver
+}
+
+/// Read an ELF binary from disk and return its highest required `GLIBC_X.Y(.Z)` version.
+pub fn max_glibc_version(path: &Path) -> Option<(u32, u32, u32)> {
+    let bytes = fs::read(path).ok()?;
+    max_glibc_version_from_bytes(&bytes)
+}
+
 /// Inspect a PE (`.dll`/`.pyd`), ELF (`.so`), or Mach-O (`.dylib`) binary and return
 /// its direct dynamic library dependency names (excluding common OS system libraries).
 pub fn list_dynamic_deps(path: &Path) -> Vec<String> {
@@ -91,4 +176,56 @@ fn is_linux_system_so(name: &str) -> bool {
         || lower.starts_with("ld-linux")
         || lower.starts_with("libutil.so")
         || lower.starts_with("libpython")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_glibc_version_tag_parses_valid_versions_and_ignores_others() {
+        assert_eq!(parse_glibc_version_tag("GLIBC_2.17"), Some((2, 17, 0)));
+        assert_eq!(parse_glibc_version_tag("GLIBC_2.34"), Some((2, 34, 0)));
+        assert_eq!(parse_glibc_version_tag("GLIBC_2.3.4"), Some((2, 3, 4)));
+
+        assert_eq!(parse_glibc_version_tag("GLIBC_PRIVATE"), None);
+        assert_eq!(parse_glibc_version_tag("GLIBCXX_3.4.30"), None);
+        assert_eq!(parse_glibc_version_tag("CXXABI_1.3.9"), None);
+        assert_eq!(parse_glibc_version_tag("GLIBC_"), None);
+        assert_eq!(parse_glibc_version_tag("GLIBC_2"), None);
+        assert_eq!(parse_glibc_version_tag("GLIBC_2.3.4.5"), None);
+        assert_eq!(parse_glibc_version_tag("GLIBC_2.3a"), None);
+        assert_eq!(parse_glibc_version_tag("glibc_2.17"), None);
+    }
+
+    #[test]
+    fn max_glibc_version_from_bytes_returns_none_for_non_elf() {
+        assert_eq!(max_glibc_version_from_bytes(b""), None);
+        assert_eq!(max_glibc_version_from_bytes(b"not an elf binary"), None);
+        assert_eq!(max_glibc_version_from_bytes(b"MZ\x90\x00"), None);
+    }
+
+    #[test]
+    fn is_vcredist_dll_matches_known_vc_runtime_dlls_case_insensitively() {
+        for dll in [
+            "vcruntime140.dll",
+            "VCRUNTIME140_1.DLL",
+            "msvcp140.dll",
+            "MSVCP140_1.dll",
+            "msvcp140_2.dll",
+            "msvcp140_codecvt_ids.dll",
+            "CONCRT140.DLL",
+        ] {
+            assert!(is_vcredist_dll(dll), "expected VC++ DLL match for {dll}");
+        }
+        for other in [
+            "kernel32.dll",
+            "ucrtbase.dll",
+            "python312.dll",
+            "msvcp120.dll",
+            "vcruntime140d.dll",
+        ] {
+            assert!(!is_vcredist_dll(other), "unexpected match for {other}");
+        }
+    }
 }

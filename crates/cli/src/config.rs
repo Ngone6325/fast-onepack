@@ -125,6 +125,8 @@ pub(crate) struct BuildConfig {
     #[serde(alias = "extra_bin")]
     pub extra_bins: Option<Vec<PathBuf>>,
     pub virtual_data: Option<bool>,
+    pub bundle_vcredist: Option<bool>,
+    pub verify: Option<bool>,
     pub zstd_level: Option<i32>,
 }
 
@@ -188,6 +190,8 @@ pub(crate) struct ResolvedBuildArgs {
     pub add_data: Vec<String>,
     pub extra_bins: Vec<PathBuf>,
     pub virtual_data: bool,
+    pub bundle_vcredist: bool,
+    pub verify: bool,
     pub zstd_level: i32,
 }
 
@@ -300,6 +304,8 @@ impl BuildConfig {
             add_data,
             extra_bins,
             virtual_data,
+            bundle_vcredist,
+            verify,
             zstd_level,
         );
 
@@ -367,6 +373,8 @@ impl BuildConfig {
             add_data: non_empty_strings(cli.add_data),
             extra_bins: non_empty_paths(cli.extra_bins),
             virtual_data: cli.no_virtual_data.then_some(false),
+            bundle_vcredist: cli.no_bundle_vcredist.then_some(false),
+            verify: true_only(cli.verify),
             zstd_level: cli.zstd_level,
         }
     }
@@ -427,6 +435,8 @@ impl BuildConfig {
             add_data: self.add_data.unwrap_or_default(),
             extra_bins: self.extra_bins.unwrap_or_default(),
             virtual_data: self.virtual_data.unwrap_or(true),
+            bundle_vcredist: self.bundle_vcredist.unwrap_or(true),
+            verify: self.verify.unwrap_or(false),
             zstd_level,
         })
     }
@@ -1093,5 +1103,49 @@ hidden_imports = ["cfg_mod"]
         let _ = fs::remove_dir_all(&empty);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root_on);
+    }
+
+    #[test]
+    fn verify_and_bundle_vcredist_defaults_config_and_cli_overrides() {
+        let empty = temp_dir("compat-default");
+        let (default_res, _) = resolve_build_args(parse_build(&["app.py"]), &empty).unwrap();
+        assert!(!default_res.verify);
+        assert!(default_res.bundle_vcredist);
+
+        let (cli_res, _) = resolve_build_args(
+            parse_build(&["app.py", "--verify", "--no-bundle-vcredist"]),
+            &empty,
+        )
+        .unwrap();
+        assert!(cli_res.verify);
+        assert!(!cli_res.bundle_vcredist);
+
+        let root_cfg = temp_dir("compat-cfg");
+        fs::write(
+            root_cfg.join("fast-onepack.toml"),
+            "entry_file = \"app.py\"\nverify = true\nbundle_vcredist = false\n",
+        )
+        .unwrap();
+        let (cfg_res, _) = resolve_build_args(parse_build(&[]), &root_cfg).unwrap();
+        assert!(cfg_res.verify);
+        assert!(!cfg_res.bundle_vcredist);
+
+        let root_override = temp_dir("compat-override");
+        fs::write(
+            root_override.join("fast-onepack.toml"),
+            "entry_file = \"app.py\"\nverify = false\nbundle_vcredist = true\n",
+        )
+        .unwrap();
+        let (override_res, _) = resolve_build_args(
+            parse_build(&["--verify", "--no-bundle-vcredist"]),
+            &root_override,
+        )
+        .unwrap();
+        assert!(override_res.verify);
+        assert!(!override_res.bundle_vcredist);
+
+        let _ = fs::remove_dir_all(&empty);
+        let _ = fs::remove_dir_all(&root_cfg);
+        let _ = fs::remove_dir_all(&root_override);
     }
 }

@@ -644,6 +644,21 @@ def _maybe_run_internal_multiprocessing(argv: list[str]) -> bool:
     return False
 
 
+def _verify_entrypoint(entry_kind: str, entry: str) -> None:
+    if entry_kind == "asgi":
+        mod_name, _, attr_path = entry.partition(":")
+        if not attr_path:
+            attr_path = "app"
+        mod = importlib.import_module(mod_name)
+        app_obj = mod
+        for part in attr_path.split("."):
+            app_obj = getattr(app_obj, part)
+    else:
+        mod_name = entry.split(":", 1)[0]
+        importlib.import_module(mod_name)
+    print(f"[fast-onepack-verify] ok: {entry_kind} {entry}", flush=True)
+
+
 def _main() -> None:
     _ensure_std_streams()
     os.makedirs(_SITE_DIR, exist_ok=True)
@@ -664,6 +679,10 @@ def _main() -> None:
     manifest = json.loads(_fast_onepack.manifest_json())
     entry_kind = manifest.get("entry_kind", "asgi")
     entry = manifest["entry"]
+
+    if os.environ.get("FAST_ONEPACK_VERIFY") == "1":
+        _verify_entrypoint(entry_kind, entry)
+        return
 
     if entry_kind == "asgi":
         default_opts = list(manifest.get("uvicorn_options") or [])

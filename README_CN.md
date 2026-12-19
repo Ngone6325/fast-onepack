@@ -31,6 +31,9 @@
   - `--keep-all-stdlib`：关闭标准库 `.pyc` 与可选原生/GUI 库（`OpenSSL`/`unicodedata`/`_decimal`/`_lzma`/`_bz2`/`_ctypes`/`sqlite3`/`xml`/`tkinter`/`tix8.4.3`）按需裁剪；
   - `--keep-tix`：在使用 `tkinter` 时保留 `tcl/tix8.4.3` 组件（默认剔除，消除 Tkinter `onedir` 最后 1 个残留 `WmDefault.py`）；
   - `--no-virtual-data`（配置 `virtual_data = false`）：关闭默认的内存虚拟数据打包，将 `*.dist-info/` 与 `tzdata/` 改回落盘提取；
+  - `--no-bundle-vcredist`（配置 `bundle_vcredist = false`）：关闭 Windows 目标下缺失 MSVC++ 运行库 DLL（`msvcp140*.dll`、`concrt140.dll` 等）的自动回退打包（默认开启；自动跳过运行时与依赖已包含的 DLL，优先检索 `site-packages` 子目录，并在 `target == host` 时回退检索宿主 `System32`）；
+  - `--verify`（配置 `verify = true`）：构建后在临时 `FAST_ONEPACK_CACHE_DIR` 下以 `FAST_ONEPACK_VERIFY=1` 执行自检（30s 超时、跳过闪屏），验证入口模块导入及 ASGI 属性路径存在且不启动 uvicorn 或 GUI 事件循环（跨平台目标自动跳过）；
+  - **Linux `GLIBC` 兼容性检查**：Linux 目标构建时自动扫描原生 `.so` 的 `SHT_GNU_VERNEED` 最高 `GLIBC_X.Y(.Z)` 依赖版本，高于 `GLIBC_2.28`（RHEL 8/CentOS 8/Debian 10 基线）时输出告警；
   - `--small`：以最小体积为目标打包（未显式传入 `--zstd-level` 时默认使用 zstd level `19`，显式传入时以 `--zstd-level` 为准）；
   - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 默认结合 `exclude_asset_prefixes` 与 `goblin` 动态库依赖闭包做**按需模块裁剪**（`PySide6` 纯 `QtWidgets` 单文件由 `85.13 MiB` 压至 `31.61 MiB`，叠加导入闭包与 `--small` 后进一步压至 `26.44 MiB` / `22.13 MiB`）；可通过 `--keep-all-qt`、`--keep-translations`、`--keep-opengl-sw` 按需保留。
 

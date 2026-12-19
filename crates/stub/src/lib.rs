@@ -752,7 +752,11 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let is_mp_internal = std::env::args_os().any(|a| {
         a == "--multiprocessing-fork" || a.to_string_lossy().starts_with("from multiprocessing.")
     });
-    if !is_mp_internal && let Some(splash_rel) = reader.manifest.splash_image.as_deref() {
+    let is_verify = std::env::var_os("FAST_ONEPACK_VERIFY").is_some_and(|v| v == "1");
+    if !is_mp_internal
+        && !is_verify
+        && let Some(splash_rel) = reader.manifest.splash_image.as_deref()
+    {
         let splash_path = site_dir.join(splash_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         splash::show_splash(&splash_path);
     }

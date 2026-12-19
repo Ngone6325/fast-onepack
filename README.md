@@ -83,6 +83,9 @@ fast-onepack inspect dist/demo-api.exe
 - `--keep-translations`: Retain Qt `translations/*.qm` files when pruning `PySide6` / `PyQt6`.
 - `--keep-opengl-sw`: Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6` / `PyQt6`.
 - `--no-virtual-data` (config `virtual_data = false`): Extract `*.dist-info/` and `tzdata/` files to disk instead of packing them in-memory as `virtual_data` archive entries (virtual data is enabled by default).
+- `--no-bundle-vcredist` (config `bundle_vcredist = false`): Disable automatic fallback bundling of missing MSVC++ redistributable DLLs (`msvcp140*.dll`, `concrt140.dll`, etc.) on Windows targets (enabled by default; skips DLLs already present in runtime/assets, searches `site-packages` subdirs then host `System32` when `target == host`).
+- `--verify` (config `verify = true`): Run a post-build self-check executing the built binary with `FAST_ONEPACK_VERIFY=1` against a temporary `FAST_ONEPACK_CACHE_DIR` (30s timeout, splash skipped) to confirm entrypoint import and ASGI attribute resolution without starting uvicorn or GUI event loops; skipped on cross-target builds.
+- **Linux `GLIBC` compatibility check**: On Linux targets, `fast-onepack build` automatically scans native `.so` assets' `SHT_GNU_VERNEED` entries for the highest required `GLIBC_X.Y(.Z)` version and warns when it exceeds `GLIBC_2.28` (RHEL 8/CentOS 8/Debian 10 baseline).
 - `--extra-bin PATH`: Copy companion executables beside the output binary.
 
 ## Benchmarks (Windows 11 x64)
