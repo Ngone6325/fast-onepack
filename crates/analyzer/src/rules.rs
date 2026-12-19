@@ -55,6 +55,14 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
         "httptools.toml",
         include_str!("../../../rules/httptools.toml"),
     ),
+    (
+        "fast_logd.toml",
+        include_str!("../../../rules/fast_logd.toml"),
+    ),
+    (
+        "fast_gmssld.toml",
+        include_str!("../../../rules/fast_gmssld.toml"),
+    ),
 ];
 
 /// Load all built-in declarative rules compiled into the binary.
@@ -94,5 +102,7 @@ mod tests {
         assert!(rules.iter().any(|r| r.name == "fastapi"));
         assert!(rules.iter().any(|r| r.name == "pydantic"));
         assert!(rules.iter().any(|r| r.name == "uvicorn"));
+        assert!(rules.iter().any(|r| r.name == "fast_logd"));
+        assert!(rules.iter().any(|r| r.name == "fast_gmssld"));
     }
 }

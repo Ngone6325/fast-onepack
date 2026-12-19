@@ -1,0 +1,11 @@
+name = "fast_gmssld"
+triggers = ["fast_gmssld"]
+include_packages = ["fast_gmssld"]
+hidden_imports = [
+    "fast_gmssld._fast_gmssld",
+    "fast_gmssld.sm2",
+    "fast_gmssld.sm3",
+    "fast_gmssld.sm4",
+    "fast_gmssld.func",
+]
+include_dist_info = ["fast_gmssld"]

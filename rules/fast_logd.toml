@@ -1,0 +1,16 @@
+name = "fast_logd"
+triggers = ["fast_logd", "fast_logd_asgi"]
+include_packages = ["fast_logd", "fast_logd_asgi"]
+hidden_imports = [
+    "fast_logd._fast_logd",
+    "fast_logd.config",
+    "fast_logd.daemon",
+    "fast_logd_asgi.asgi",
+    "fast_logd_asgi.middleware",
+    "fast_logd_asgi.clients",
+    "fast_logd_asgi.http_audit",
+    "fast_logd_asgi.httpx_audit",
+    "fast_logd_asgi.requests_audit",
+    "fast_logd_asgi.aiohttp_audit",
+]
+include_dist_info = ["fast_logd", "fast_logd_asgi"]

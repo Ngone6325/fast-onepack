@@ -164,6 +164,9 @@ struct BuildArgs {
     /// Disable import-aware pruning of optional stdlib native libraries (sqlite3/xml/pyexpat).
     #[arg(long)]
     keep_all_stdlib: bool,
+    /// Optional companion executable(s) copied beside the output binary (e.g. `fast-logd.exe`).
+    #[arg(long = "extra-bin")]
+    extra_bins: Vec<PathBuf>,
     /// Zstd compression level (1..=19) for runtime/native/data entries.
     #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
     zstd_level: i32,
@@ -536,6 +539,30 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         }
     };
     let d_pack = t_pack.elapsed();
+
+    // Copy optional companion executables (e.g. `fast-logd.exe`) beside the final binary.
+    if !args.extra_bins.is_empty() {
+        let bin_parent = match pack_mode {
+            PackMode::Onefile => final_output.parent().unwrap_or(&args.out_dir),
+            PackMode::Onedir => final_output.as_path(),
+        };
+        for bin in &args.extra_bins {
+            let fname = bin
+                .file_name()
+                .with_context(|| format!("invalid --extra-bin path: {}", bin.display()))?;
+            let dst = bin_parent.join(fname);
+            fs::copy(bin, &dst).with_context(|| {
+                format!(
+                    "failed to copy --extra-bin {} -> {}",
+                    bin.display(),
+                    dst.display()
+                )
+            })?;
+            #[cfg(unix)]
+            fast_onepack_archive::set_executable_bit(&dst)?;
+        }
+    }
+
     let d_total = t_total.elapsed();
 
     let output_bytes = path_size_bytes(&final_output);
