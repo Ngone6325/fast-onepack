@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+#[cfg(any(windows, test))]
+use anyhow::{Context, bail};
 
 /// Version metadata embedded into Windows PE `RT_VERSION` (`VS_VERSIONINFO`) resources.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
