@@ -2,7 +2,6 @@ entry_file = "app.py"
 name = "tkinter-demo"
 mode = "onefile"
 windowed = true
-out_dir = "dist"
 add_data = ["assets=assets"]
 
 [profiles.dev]
