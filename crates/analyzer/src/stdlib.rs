@@ -138,6 +138,22 @@ pub fn compute_stdlib_closure(stdlib_dir: &Path, seeds: &BTreeSet<String>) -> BT
                         }
                     }
                 }
+                // `importlib.metadata` calls `email.message_from_string()` (which lazily imports
+                // `email.parser`, and `email.feedparser` lazily imports `email.message`).
+                // On Python 3.14+, `importlib.metadata._assemble_message()` also lazily imports
+                // `._adapters` (which imports `email.policy` on 3.15+).
+                if mod_name == "importlib.metadata" {
+                    for sub in [
+                        "importlib.metadata._adapters",
+                        "email.parser",
+                        "email.feedparser",
+                        "email.message",
+                    ] {
+                        if index.contains_key(sub) {
+                            enqueue(sub, &mut queued, &mut queue);
+                        }
+                    }
+                }
                 batch.push((mod_name, info.path.clone(), info.is_package));
             }
         }
@@ -653,6 +669,83 @@ def __getattr__(name):
         assert!(with_cf.contains("concurrent.futures"));
         assert!(with_cf.contains("concurrent.futures.thread"));
         assert!(with_cf.contains("concurrent.futures.process"));
+
+        let _ = fs::remove_dir_all(&stdlib);
+    }
+
+    #[test]
+    fn importlib_metadata_retains_lazy_email_parser_and_adapters() {
+        let stdlib = temp_stdlib("importlib-metadata");
+        write_py(&stdlib, "importlib/__init__.py", "");
+        write_py(
+            &stdlib,
+            "importlib/metadata/__init__.py",
+            r#"
+import email
+def _assemble_message(text):
+    from . import _adapters
+    return _adapters.Message(email.message_from_string(text))
+"#,
+        );
+        write_py(
+            &stdlib,
+            "importlib/metadata/_adapters.py",
+            "import email.message\nimport email.policy\n",
+        );
+        write_py(
+            &stdlib,
+            "email/__init__.py",
+            r#"
+def message_from_string(s):
+    from email.parser import Parser
+    return Parser().parsestr(s)
+"#,
+        );
+        write_py(
+            &stdlib,
+            "email/parser.py",
+            "from email.feedparser import FeedParser\n",
+        );
+        write_py(
+            &stdlib,
+            "email/feedparser.py",
+            r#"
+def _new_message():
+    from email.message import Message
+    return Message()
+"#,
+        );
+        write_py(&stdlib, "email/message.py", "import email.errors\n");
+        write_py(&stdlib, "email/errors.py", "");
+        write_py(&stdlib, "email/policy.py", "");
+
+        let empty_seeds: BTreeSet<String> = BTreeSet::new();
+        let without_meta = compute_stdlib_closure(&stdlib, &empty_seeds);
+        assert!(!without_meta.contains("email.parser"));
+        assert!(!without_meta.contains("email.feedparser"));
+        assert!(!without_meta.contains("email.message"));
+        assert!(!without_meta.contains("importlib.metadata._adapters"));
+
+        let meta_seeds: BTreeSet<String> = ["importlib.metadata"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let with_meta = compute_stdlib_closure(&stdlib, &meta_seeds);
+        for expected in [
+            "importlib.metadata",
+            "importlib.metadata._adapters",
+            "email",
+            "email.parser",
+            "email.feedparser",
+            "email.message",
+            "email.errors",
+            "email.policy",
+        ] {
+            assert!(
+                with_meta.contains(expected),
+                "missing {expected} in {with_meta:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&stdlib);
     }

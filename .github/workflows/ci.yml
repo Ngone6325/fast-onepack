@@ -138,3 +138,197 @@ jobs:
           $json = Get-Content $report -Raw | ConvertFrom-Json
           Write-Host ($json | ConvertTo-Json -Compress)
           if (-not $json.ok -or $json.counter_text -ne "Clicks: 1") { throw "Unexpected tk-demo report" }
+
+  smoke-py-versions:
+    name: Smoke Python versions (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Smoke test Python 3.10/3.14/3.15/3.14t/3.15t (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMPDIR_SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR_SMOKE"' EXIT
+          cat > "$TMPDIR_SMOKE/smoke.py" <<'PY'
+          import importlib.metadata
+          import json
+          import multiprocessing as mp
+          import os
+          import sys
+          import sysconfig
+          import tempfile
+          import urllib.parse
+
+          def _worker(q):
+              q.put(42)
+
+          def main():
+              assert getattr(sys, "frozen", False) is True, f"sys.frozen={getattr(sys, 'frozen', None)}"
+
+              expected_ver = os.environ["EXPECT_PY_VER"]
+              is_ft = expected_ver.endswith("t")
+              major, minor = map(int, expected_ver.rstrip("t").split("."))
+              assert sys.version_info[:2] == (major, minor), (sys.version_info, expected_ver)
+
+              cjk = "你好世界日本語한국어"
+              assert cjk.encode("utf-8").decode("utf-8") == cjk
+              assert "你好世界".encode("gbk").decode("gbk") == "你好世界"
+              assert "日本語".encode("shift_jis").decode("shift_jis") == "日本語"
+              assert "한국어".encode("euc_kr").decode("euc_kr") == "한국어"
+
+              parsed = urllib.parse.urlsplit("https://例え.jp/path?k=中文#frag")
+              assert parsed.scheme == "https" and parsed.hostname == "例え.jp"
+              qs = urllib.parse.urlencode({"k": cjk})
+              assert urllib.parse.parse_qs(qs)["k"] == [cjk]
+
+              ctx = mp.get_context("spawn")
+              q = ctx.Queue()
+              p = ctx.Process(target=_worker, args=(q,))
+              p.start()
+              val = q.get(timeout=20)
+              p.join(timeout=20)
+              assert p.exitcode == 0 and val == 42, (p.exitcode, val)
+
+              with tempfile.TemporaryDirectory() as td:
+                  dist = os.path.join(td, "resdemo-0.1.0.dist-info")
+                  os.makedirs(dist)
+                  with open(os.path.join(dist, "METADATA"), "w", encoding="utf-8") as f:
+                      f.write("Metadata-Version: 2.1\nName: resdemo\nVersion: 0.1.0\n")
+                  sys.path.insert(0, td)
+                  try:
+                      assert importlib.metadata.version("resdemo") == "0.1.0"
+                  finally:
+                      sys.path.remove(td)
+
+              gil_disabled = sysconfig.get_config_var("Py_GIL_DISABLED")
+              is_gil_enabled = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+              if is_ft:
+                  assert gil_disabled == 1, f"Py_GIL_DISABLED={gil_disabled!r}"
+                  assert is_gil_enabled is False, f"_is_gil_enabled={is_gil_enabled!r}"
+              else:
+                  assert gil_disabled in (None, 0), f"Py_GIL_DISABLED={gil_disabled!r}"
+
+              print(json.dumps({
+                  "ok": True,
+                  "expected": expected_ver,
+                  "version": sys.version.split()[0],
+                  "py_gil_disabled": gil_disabled,
+                  "gil_enabled": is_gil_enabled,
+              }, ensure_ascii=True))
+
+          if __name__ == "__main__":
+              mp.freeze_support()
+              main()
+          PY
+
+          for VER in 3.10 3.14 3.15 3.14t 3.15t; do
+            echo "=== Testing Python $VER ==="
+            NAME="smoke-${VER//./}"
+            ./target/release/fast-onepack build "$TMPDIR_SMOKE/smoke.py" \
+              --python "$VER" --mode onefile --name "$NAME" --out-dir "$TMPDIR_SMOKE/dist" --verify
+            EXPECT_PY_VER="$VER" "$TMPDIR_SMOKE/dist/$NAME"
+          done
+      - name: Smoke test Python 3.10/3.14/3.15/3.14t/3.15t (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmp = Join-Path $env:RUNNER_TEMP "fast-onepack-py-matrix"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            @'
+          import importlib.metadata
+          import json
+          import multiprocessing as mp
+          import os
+          import sys
+          import sysconfig
+          import tempfile
+          import urllib.parse
+
+          def _worker(q):
+              q.put(42)
+
+          def main():
+              assert getattr(sys, "frozen", False) is True, f"sys.frozen={getattr(sys, 'frozen', None)}"
+
+              expected_ver = os.environ["EXPECT_PY_VER"]
+              is_ft = expected_ver.endswith("t")
+              major, minor = map(int, expected_ver.rstrip("t").split("."))
+              assert sys.version_info[:2] == (major, minor), (sys.version_info, expected_ver)
+
+              cjk = "你好世界日本語한국어"
+              assert cjk.encode("utf-8").decode("utf-8") == cjk
+              assert "你好世界".encode("gbk").decode("gbk") == "你好世界"
+              assert "日本語".encode("shift_jis").decode("shift_jis") == "日本語"
+              assert "한국어".encode("euc_kr").decode("euc_kr") == "한국어"
+
+              parsed = urllib.parse.urlsplit("https://例え.jp/path?k=中文#frag")
+              assert parsed.scheme == "https" and parsed.hostname == "例え.jp"
+              qs = urllib.parse.urlencode({"k": cjk})
+              assert urllib.parse.parse_qs(qs)["k"] == [cjk]
+
+              ctx = mp.get_context("spawn")
+              q = ctx.Queue()
+              p = ctx.Process(target=_worker, args=(q,))
+              p.start()
+              val = q.get(timeout=20)
+              p.join(timeout=20)
+              assert p.exitcode == 0 and val == 42, (p.exitcode, val)
+
+              with tempfile.TemporaryDirectory() as td:
+                  dist = os.path.join(td, "resdemo-0.1.0.dist-info")
+                  os.makedirs(dist)
+                  with open(os.path.join(dist, "METADATA"), "w", encoding="utf-8") as f:
+                      f.write("Metadata-Version: 2.1\nName: resdemo\nVersion: 0.1.0\n")
+                  sys.path.insert(0, td)
+                  try:
+                      assert importlib.metadata.version("resdemo") == "0.1.0"
+                  finally:
+                      sys.path.remove(td)
+
+              gil_disabled = sysconfig.get_config_var("Py_GIL_DISABLED")
+              is_gil_enabled = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+              if is_ft:
+                  assert gil_disabled == 1, f"Py_GIL_DISABLED={gil_disabled!r}"
+                  assert is_gil_enabled is False, f"_is_gil_enabled={is_gil_enabled!r}"
+              else:
+                  assert gil_disabled in (None, 0), f"Py_GIL_DISABLED={gil_disabled!r}"
+
+              print(json.dumps({
+                  "ok": True,
+                  "expected": expected_ver,
+                  "version": sys.version.split()[0],
+                  "py_gil_disabled": gil_disabled,
+                  "gil_enabled": is_gil_enabled,
+              }, ensure_ascii=True))
+
+          if __name__ == "__main__":
+              mp.freeze_support()
+              main()
+          '@ | Set-Content -Path (Join-Path $tmp "smoke.py") -Encoding UTF8
+
+            foreach ($ver in @("3.10", "3.14", "3.15", "3.14t", "3.15t")) {
+              Write-Host "=== Testing Python $ver ==="
+              $name = "smoke-$($ver -replace '\.', '')"
+              & .\target\release\fast-onepack.exe build (Join-Path $tmp "smoke.py") `
+                --python $ver --mode onefile --name $name --out-dir (Join-Path $tmp "dist") --verify
+              if ($LASTEXITCODE -ne 0) { throw "fast-onepack build failed for $ver" }
+              $env:EXPECT_PY_VER = $ver
+              & (Join-Path $tmp "dist\$name.exe")
+              if ($LASTEXITCODE -ne 0) { throw "smoke binary failed for $ver" }
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+          }
