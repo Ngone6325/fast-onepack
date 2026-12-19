@@ -845,11 +845,7 @@ fn collect_whole_package(
                     continue;
                 };
                 let rel_slash = rel.to_string_lossy().replace('\\', "/");
-                if rel_slash.contains("/__pycache__/")
-                    || rel_slash.ends_with(".py")
-                    || rel_slash.ends_with(".pyc")
-                    || rel_slash.ends_with(".pyo")
-                    || rel_slash.ends_with(".pyi")
+                if is_non_runtime_package_asset(&rel_slash)
                     || is_excluded_asset(&rel_slash, excluded_asset_prefixes)
                 {
                     continue;
@@ -1030,6 +1026,33 @@ fn is_excluded_asset(rel_slash: &str, prefixes: &[String]) -> bool {
     }
     let lower = rel_slash.to_ascii_lowercase();
     prefixes.iter().any(|p| lower.starts_with(p))
+}
+
+/// Filter non-runtime source/typing/agent files when collecting whole packages from `site-packages`.
+/// Keeps `cffi/*.h` because `cffi.recompiler` reads those headers when invoked at runtime.
+fn is_non_runtime_package_asset(rel_slash: &str) -> bool {
+    let lower = rel_slash.to_ascii_lowercase();
+    if lower.contains("/__pycache__/")
+        || lower.starts_with(".agents/")
+        || lower.contains("/.agents/")
+    {
+        return true;
+    }
+    let fname = lower.rsplit('/').next().unwrap_or(&lower);
+    if fname == "py.typed" {
+        return true;
+    }
+    if lower.ends_with(".py")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".pyo")
+        || lower.ends_with(".pyi")
+        || lower.ends_with(".pxd")
+        || lower.ends_with(".pyx")
+        || lower.ends_with(".c")
+    {
+        return true;
+    }
+    lower == "urllib3/contrib/emscripten/emscripten_fetch_worker.js"
 }
 
 fn is_optional_pillow_gui_bridge(mod_name: &str) -> bool {
@@ -2179,6 +2202,97 @@ mod tests {
         assert!(asset_set.contains("numpy/_core/_multiarray_umath.cp312-win_amd64.pyd"));
         assert!(asset_set.contains("cryptography/hazmat/bindings/_rust.pyd"));
         assert!(asset_set.contains("_cffi_backend.cp312-win_amd64.pyd"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_whole_package_drops_non_runtime_junk_and_keeps_runtime_assets() {
+        let tmp = temp_dir("dev-junk");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        for dir in [
+            "fastapi/.agents/skills/fastapi",
+            "httptools/parser",
+            "websockets",
+            "urllib3/contrib/emscripten",
+            "certifi",
+            "cffi",
+        ] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("app.py");
+        fs::write(&entry, "X = 1\n").unwrap();
+        for f in [
+            ("fastapi/__init__.py", ""),
+            ("fastapi/py.typed", ""),
+            ("fastapi/.agents/skills/fastapi/SKILL.md", "# doc\n"),
+            ("httptools/__init__.py", ""),
+            ("httptools/parser/cparser.pxd", "cdef extern:\n"),
+            ("httptools/parser/parser.pyx", "cdef class P:\n"),
+            ("httptools/parser/types.pyi", "class P: ...\n"),
+            ("websockets/__init__.py", ""),
+            ("websockets/speedups.c", "/* c src */\n"),
+            ("urllib3/__init__.py", ""),
+            (
+                "urllib3/contrib/emscripten/emscripten_fetch_worker.js",
+                "// js\n",
+            ),
+            ("certifi/__init__.py", ""),
+            ("certifi/cacert.pem", "-----BEGIN CERTIFICATE-----\n"),
+            ("cffi/__init__.py", ""),
+            ("cffi/_cffi_include.h", "/* header */\n"),
+        ] {
+            fs::write(sp_dir.join(f.0), f.1).unwrap();
+        }
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![
+                "fastapi".into(),
+                "httptools".into(),
+                "websockets".into(),
+                "urllib3".into(),
+                "certifi".into(),
+                "cffi".into(),
+            ],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        let assets: BTreeSet<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        assert!(assets.contains("certifi/cacert.pem"), "assets={assets:?}");
+        assert!(assets.contains("cffi/_cffi_include.h"), "assets={assets:?}");
+
+        for dropped in [
+            "fastapi/py.typed",
+            "fastapi/.agents/skills/fastapi/SKILL.md",
+            "httptools/parser/cparser.pxd",
+            "httptools/parser/parser.pyx",
+            "httptools/parser/types.pyi",
+            "websockets/speedups.c",
+            "urllib3/contrib/emscripten/emscripten_fetch_worker.js",
+        ] {
+            assert!(
+                !assets.contains(dropped),
+                "expected {dropped} to be filtered out, assets={assets:?}"
+            );
+        }
+
+        assert!(is_non_runtime_package_asset("fastapi/PY.TYPED"));
+        assert!(is_non_runtime_package_asset(".agents/notes.md"));
+        assert!(is_non_runtime_package_asset("pkg/Foo.PXD"));
+        assert!(!is_non_runtime_package_asset("pkg/custom_worker.js"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

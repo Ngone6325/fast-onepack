@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +20,58 @@ pub const SITECUSTOMIZE_PY: &str = include_str!("sitecustomize.py");
 const MIN_COMPRESS_LEN: usize = 64;
 /// Default zstd compression level (fast build + strong ratio).
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+/// zstd levels at or above this threshold allocate large `CCtx` tables.
+const HIGH_LEVEL_ZSTD_MIN: i32 = 15;
+/// Bound parallel workers for zstd levels 15–19 with tuned `W=22, C=22, H=21` tables (~28 MiB/thread).
+const HIGH_LEVEL_ZSTD_THREADS: usize = 4;
+/// Bound parallel workers for ultra levels (>= 20) where default window/chain tables remain unmodified.
+const ULTRA_LEVEL_ZSTD_THREADS: usize = 2;
+/// Bound parallel workers for default/fast zstd levels (< 15) to avoid 16x concurrent `CCtx` + raw DLL spikes.
+const DEFAULT_ZSTD_THREADS: usize = 4;
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+}
+
+fn compress_zstd(raw: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    ZSTD_COMPRESSOR.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let needs_init = !matches!(guard.as_ref(), Some((cached, _)) if *cached == level);
+        if needs_init {
+            let mut comp = zstd::bulk::Compressor::new(level)?;
+            if (HIGH_LEVEL_ZSTD_MIN..=19).contains(&level) {
+                // Keep level 15-19 strategy/search depth while trimming `btultra2` tables from
+                // W=23/C=24/H=22 (~88 MiB/thread) to W=22/C=22/H=21 (~28 MiB/thread).
+                use zstd::zstd_safe::CParameter;
+                comp.set_parameter(CParameter::WindowLog(22))?;
+                comp.set_parameter(CParameter::ChainLog(22))?;
+                comp.set_parameter(CParameter::HashLog(21))?;
+            }
+            *guard = Some((level, comp));
+        }
+        let (_, compressor) = guard.as_mut().unwrap();
+        let mut comp = compressor.compress(raw)?;
+        if comp.len() < raw.len() {
+            comp.shrink_to_fit();
+        }
+        Ok(comp)
+    })
+}
+
+fn zstd_worker_cap(zstd_level: i32) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let max_threads = if zstd_level >= 20 {
+        ULTRA_LEVEL_ZSTD_THREADS
+    } else if zstd_level >= HIGH_LEVEL_ZSTD_MIN {
+        HIGH_LEVEL_ZSTD_THREADS
+    } else {
+        DEFAULT_ZSTD_THREADS
+    };
+    cpus.min(max_threads)
+}
 
 /// Idempotently write `sitecustomize.py` into `site_dir` (skips write if identical content exists).
 pub fn ensure_sitecustomize(site_dir: &Path) -> Result<PathBuf> {
@@ -192,10 +245,25 @@ pub fn write_archive(
         validate_relative_path(&input.path)?;
     }
 
-    let prepared: Vec<PreparedChunk> = inputs
-        .into_par_iter()
-        .map(|item| prepare_chunk(item, zstd_level))
-        .collect::<Result<Vec<_>>>()?;
+    let has_zstd = inputs.iter().any(|i| i.codec_hint == Codec::Zstd);
+    let prepared: Vec<PreparedChunk> = if has_zstd {
+        let cap = zstd_worker_cap(zstd_level);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(cap)
+            .build()
+            .map_err(io::Error::other)?;
+        pool.install(|| {
+            inputs
+                .into_par_iter()
+                .map(|item| prepare_chunk(item, zstd_level))
+                .collect::<Result<Vec<_>>>()
+        })?
+    } else {
+        inputs
+            .into_par_iter()
+            .map(|item| prepare_chunk(item, zstd_level))
+            .collect::<Result<Vec<_>>>()?
+    };
 
     // Compute deterministic hashes separately for runtime and extractable site/data payloads.
     let mut rt_items: Vec<(&str, &[u8; 32], bool, Option<&str>)> = Vec::new();
@@ -300,7 +368,7 @@ fn prepare_chunk(item: InputEntry, zstd_level: i32) -> Result<PreparedChunk> {
     } else {
         match item.codec_hint {
             Codec::Zstd => {
-                let comp = zstd::bulk::compress(&raw, zstd_level).map_err(io::Error::other)?;
+                let comp = compress_zstd(&raw, zstd_level).map_err(io::Error::other)?;
                 if comp.len() < raw.len() {
                     (Codec::Zstd, comp)
                 } else {
@@ -1131,5 +1199,96 @@ mod tests {
         let parsed: ArchiveEntry = serde_json::from_str(legacy).unwrap();
         assert!(!parsed.executable);
         assert!(!parsed.is_package);
+    }
+
+    #[test]
+    fn high_level_zstd_reuses_compressor_and_falls_back_to_raw() {
+        let tmp = temp_dir("zstd-high");
+        let out = tmp.join("high.fopk");
+        let p1 = b"high-level-zstd-payload-".repeat(200);
+        let p2 = b"second-file-same-thread-pool-".repeat(150);
+        // Deterministic pseudo-random bytes that cannot compress smaller than input.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let incompressible: Vec<u8> = (0..256)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x & 0xff) as u8
+            })
+            .collect();
+
+        let inputs = vec![
+            InputEntry {
+                path: "a.bin".into(),
+                kind: EntryKind::Data,
+                codec_hint: Codec::Zstd,
+                source: InputSource::Bytes(p1.clone()),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            },
+            InputEntry {
+                path: "b.bin".into(),
+                kind: EntryKind::Data,
+                codec_hint: Codec::Zstd,
+                source: InputSource::Bytes(p2.clone()),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            },
+            InputEntry {
+                path: "rand.bin".into(),
+                kind: EntryKind::Data,
+                codec_hint: Codec::Zstd,
+                source: InputSource::Bytes(incompressible.clone()),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            },
+        ];
+
+        write_archive(&out, None, sample_manifest(), inputs, 19).unwrap();
+        let reader = ArchiveReader::open(&out).unwrap();
+        let a = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == "a.bin")
+            .unwrap();
+        let b = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == "b.bin")
+            .unwrap();
+        let rand = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == "rand.bin")
+            .unwrap();
+
+        assert_eq!(a.codec, Codec::Zstd);
+        assert!(a.compressed_len < a.uncompressed_len);
+        assert_eq!(reader.read_entry(a).unwrap(), p1);
+
+        assert_eq!(b.codec, Codec::Zstd);
+        assert!(b.compressed_len < b.uncompressed_len);
+        assert_eq!(reader.read_entry(b).unwrap(), p2);
+
+        assert_eq!(rand.codec, Codec::Raw);
+        assert_eq!(rand.compressed_len, rand.uncompressed_len);
+        assert_eq!(reader.read_entry(rand).unwrap(), incompressible);
+
+        // Also exercise switching cached compressor level on the same thread (19 -> 3).
+        let switched = compress_zstd(&p1, 3).unwrap();
+        let restored = zstd::bulk::decompress(&switched, p1.len()).unwrap();
+        assert_eq!(restored, p1);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
