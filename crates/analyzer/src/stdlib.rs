@@ -117,6 +117,18 @@ pub fn compute_stdlib_closure(stdlib_dir: &Path, seeds: &BTreeSet<String>) -> BT
             }
             if let Some(info) = index.get(&mod_name) {
                 closure.insert(mod_name.clone());
+                // `sysconfig._init_posix()` dynamically calls `__import__("_sysconfigdata_...")`,
+                // and macOS `_init_config_vars()` / `get_platform()` lazily import `_osx_support`.
+                if mod_name == "sysconfig" {
+                    for candidate in index.keys() {
+                        if candidate.starts_with("_sysconfigdata") {
+                            enqueue(candidate, &mut queued, &mut queue);
+                        }
+                    }
+                    if index.contains_key("_osx_support") {
+                        enqueue("_osx_support", &mut queued, &mut queue);
+                    }
+                }
                 batch.push((mod_name, info.path.clone(), info.is_package));
             }
         }
@@ -532,11 +544,31 @@ mod tests {
         write_py(&stdlib, "logging.py", "");
         write_py(&stdlib, "shutil.py", "");
         write_py(&stdlib, "tempfile.py", "");
+        write_py(
+            &stdlib,
+            "sysconfig.py",
+            "def _init_posix(v):\n    __import__('_sysconfigdata__linux_x86_64-linux-gnu')\n",
+        );
+        write_py(
+            &stdlib,
+            "_sysconfigdata__linux_x86_64-linux-gnu.py",
+            "build_time_vars = {}\n",
+        );
+        write_py(&stdlib, "_osx_support.py", "import os\n");
         let closure2 = compute_stdlib_closure(&stdlib, &active_seeds);
         assert!(closure2.contains("multiprocessing.pool"));
         assert!(closure2.contains("logging"));
         assert!(closure2.contains("bz2"));
         assert!(closure2.contains("hashlib"));
+        assert!(!closure2.contains("_sysconfigdata__linux_x86_64-linux-gnu"));
+        assert!(!closure2.contains("_osx_support"));
+
+        let sysconfig_seeds: BTreeSet<String> =
+            ["sysconfig"].into_iter().map(String::from).collect();
+        let closure3 = compute_stdlib_closure(&stdlib, &sysconfig_seeds);
+        assert!(closure3.contains("sysconfig"));
+        assert!(closure3.contains("_sysconfigdata__linux_x86_64-linux-gnu"));
+        assert!(closure3.contains("_osx_support"));
 
         let _ = fs::remove_dir_all(&stdlib);
     }
