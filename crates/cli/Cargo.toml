@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/Ngone6325/fast-onepack"
-description = "Fast Rust-powered packager for Python (FastAPI + Pydantic) with auto python-build-standalone"
+description = "Fast Rust-powered general Python packager for GUI, web, data/CV, and CLI apps with auto python-build-standalone"
 
 [[bin]]
 name = "fast-onepack"

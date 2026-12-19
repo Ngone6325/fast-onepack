@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README_CN.md)
 
-Fast Rust-powered Python packager for **desktop GUIs (Tkinter, CustomTkinter, PySide6, PyQt6)**, **scripts/CLIs**, and **FastAPI + Pydantic** services on **Windows, Linux, and macOS**. Embeds `libpython` in-process via `libloading` with zero `python.exe`, zero `python3XX.zip`, zero app/stdlib `.py`/`.pyc` on disk, automatic `astral-sh/python-build-standalone` fetching, parallel `zstd` compression, and a built-in Rust `_fast_onepack` importer (including `--multiprocessing-fork` for `uvicorn --workers N`).
+Fast Rust-powered general Python packager for **desktop GUIs (Tkinter, CustomTkinter, PySide6, PyQt6)**, **web/cloud backends (FastAPI, Flask, Django, boto3, SQLAlchemy, psycopg, asyncpg)**, **data/CV apps (NumPy, pandas, SciPy, Matplotlib, OpenCV, Pillow)**, and **scripts/CLIs** on **Windows, Linux, and macOS**. Embeds `libpython` in-process via `libloading` with zero `python.exe`, zero `python3XX.zip`, zero app/stdlib `.py`/`.pyc` on disk, in-memory `dist-info`/`tzdata`, `fast-onepack.toml` / `pyproject.toml` config, 30 built-in rules, automatic `astral-sh/python-build-standalone` fetching, parallel `zstd` compression, and a built-in Rust `_fast_onepack` importer (including `--multiprocessing-fork` for `uvicorn --workers N`).
 
 ## Workspace Layout
 

@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-面向 **Windows、Linux 与 macOS** 的 Rust 高性能通用 Python 打包器，覆盖 **桌面 GUI（Tkinter / CustomTkinter / PySide6 / PyQt6）**、**脚本/CLI** 以及 **FastAPI + Pydantic v2 + Uvicorn** 服务。支持自动拉取 `astral-sh/python-build-standalone`、并行 `zstd` 分块压缩、内容哈希持久化缓存与纯 `.pyc` 内存直载。
+面向 **Windows、Linux 与 macOS** 的 Rust 高性能通用 Python 打包器，覆盖 **桌面 GUI（Tkinter / CustomTkinter / PySide6 / PyQt6）**、**Web 与云后端（FastAPI / Flask / Django / boto3 / SQLAlchemy / psycopg / asyncpg）**、**数据科学/图像（NumPy / pandas / SciPy / Matplotlib / OpenCV / Pillow）** 以及 **脚本/CLI**。基于进程内嵌 `libpython`、零 `python.exe`/零 `python3XX.zip`/业务与标准库零 `.py`/`.pyc` 落盘、`dist-info`/`tzdata` 内存直读、30 条内置规则、`fast-onepack.toml` 配置、并行 `zstd` 压缩与 `astral-sh/python-build-standalone` 自动拉取。
 
 ## 核心设计（Level 2 进程内嵌架构）
 
