@@ -344,12 +344,14 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
 
     // 2. Analyze Python imports, rules, native binaries, and dist-info metadata in parallel.
     let t_an = Instant::now();
+    let extra_ignore_dirs = vec![default_cache_root(), args.out_dir.clone()];
     let analysis = analyze_project(&AnalyzeRequest {
         entry_file: entry_file.clone(),
         entry_module,
         venv_dir: args.venv.clone(),
         extra_site_dirs: args.extra_site_dirs,
         extra_src_dirs: args.extra_src_dirs,
+        extra_ignore_dirs,
         hidden_imports: args.hidden_imports,
         exclude_modules: args.exclude_modules,
         include_packages: args.include_packages,

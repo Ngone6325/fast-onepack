@@ -33,6 +33,7 @@ pub struct AnalyzeRequest {
     pub venv_dir: Option<PathBuf>,
     pub extra_site_dirs: Vec<PathBuf>,
     pub extra_src_dirs: Vec<PathBuf>,
+    pub extra_ignore_dirs: Vec<PathBuf>,
     pub hidden_imports: Vec<String>,
     pub exclude_modules: Vec<String>,
     pub include_packages: Vec<String>,
@@ -165,7 +166,19 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         search_roots.push((sp.clone(), false));
     }
 
-    let index = index_python_modules(&search_roots, &excludes);
+    let mut ignore_dirs: Vec<PathBuf> = req
+        .extra_ignore_dirs
+        .iter()
+        .map(|d| normalize_path(d))
+        .collect();
+    if let Some(venv) = &req.venv_dir {
+        ignore_dirs.push(normalize_path(venv));
+    }
+    let normalized_roots: Vec<(PathBuf, bool)> = search_roots
+        .into_iter()
+        .map(|(p, is_user)| (normalize_path(&p), is_user))
+        .collect();
+    let index = index_python_modules(&normalized_roots, &excludes, &ignore_dirs);
     let mut modules_map: BTreeMap<String, PythonModuleFile> = BTreeMap::new();
     let mut assets_map: BTreeMap<String, SiteAssetFile> = BTreeMap::new();
     let mut dist_info_prefixes: BTreeSet<String> = BTreeSet::new();
@@ -203,8 +216,9 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
 
     // Also include sibling .py files in user entry directory if it's a normal project dir (shallow).
     if let Some(entry_parent) = req.entry_file.parent() {
+        let norm_parent = normalize_path(entry_parent);
         for (mod_name, entry) in &index.modules {
-            if entry.is_user_code && entry.source_path.starts_with(entry_parent) {
+            if entry.is_user_code && entry.source_path.starts_with(&norm_parent) {
                 enqueue_module(mod_name, &mut seen_imports, &mut queue);
             }
         }
@@ -428,7 +442,35 @@ struct ModuleIndex {
     modules: HashMap<String, IndexedModule>,
 }
 
-fn index_python_modules(roots: &[(PathBuf, bool)], excludes: &BTreeSet<String>) -> ModuleIndex {
+fn should_skip_user_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".hg"
+            | ".svn"
+            | ".venv"
+            | "venv"
+            | "env"
+            | "target"
+            | "dist"
+            | "build"
+            | "node_modules"
+            | "runtime-cache"
+            | "site-cache"
+            | "stdlib-pyc"
+            | "stdlib-zips"
+            | "runtimes"
+    ) || name.starts_with(".venv-")
+        || name.starts_with("venv-")
+        || name.starts_with("dist-")
+        || name.starts_with("work-")
+}
+
+fn index_python_modules(
+    roots: &[(PathBuf, bool)],
+    excludes: &BTreeSet<String>,
+    ignore_dirs: &[PathBuf],
+) -> ModuleIndex {
     let mut modules = HashMap::new();
     for (root, is_user) in roots {
         if !root.is_dir() {
@@ -441,23 +483,26 @@ fn index_python_modules(roots: &[(PathBuf, bool)], excludes: &BTreeSet<String>) 
             .into_iter()
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                if name == "__pycache__"
-                    || name.ends_with(".dist-info")
-                    || name.ends_with(".egg-info")
-                {
-                    return false;
-                }
-                if e.depth() == 1 && !*is_user && excludes.contains(name.as_ref()) {
-                    return false;
-                }
-                if *is_user
-                    && (name == ".venv"
-                        || name == "target"
-                        || name == "dist"
-                        || name == "build"
-                        || name == ".git")
-                {
-                    return false;
+                if e.depth() > 0 {
+                    if *is_user
+                        && ignore_dirs
+                            .iter()
+                            .any(|ig| e.path() == ig || e.path().starts_with(ig))
+                    {
+                        return false;
+                    }
+                    if name == "__pycache__"
+                        || name.ends_with(".dist-info")
+                        || name.ends_with(".egg-info")
+                    {
+                        return false;
+                    }
+                    if e.depth() == 1 && !*is_user && excludes.contains(name.as_ref()) {
+                        return false;
+                    }
+                    if *is_user && e.file_type().is_dir() && should_skip_user_dir(name.as_ref()) {
+                        return false;
+                    }
                 }
                 true
             })
@@ -644,6 +689,18 @@ fn enqueue_module(
     }
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
+}
+
 fn is_excluded(mod_name: &str, excludes: &BTreeSet<String>) -> bool {
     let top = mod_name.split('.').next().unwrap_or(mod_name);
     excludes.contains(mod_name) || excludes.contains(top)
@@ -719,6 +776,7 @@ mod tests {
             venv_dir: None,
             extra_site_dirs: vec![sp_dir],
             extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
             hidden_imports: vec![],
             exclude_modules: vec![],
             include_packages: vec![],
@@ -760,6 +818,7 @@ mod tests {
             venv_dir: None,
             extra_site_dirs: vec![sp_dir],
             extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
             hidden_imports: vec![],
             exclude_modules: vec![],
             include_packages: vec![],
@@ -778,6 +837,49 @@ mod tests {
                 .iter()
                 .any(|a| !a.is_native && a.rel_path == "fast_gmssld-0.3.0.dist-info/METADATA")
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skips_venvs_caches_and_explicit_ignore_dirs() {
+        let tmp = temp_dir("ignores");
+        let app_dir = tmp.join("build").join("bench");
+        fs::create_dir_all(&app_dir).unwrap();
+        let entry = app_dir.join("app.py");
+        fs::write(&entry, "X = 1\n").unwrap();
+
+        let custom_cache = app_dir.join("my-cache");
+        for polluted in [
+            app_dir.join(".venv-pilot").join("bad1.py"),
+            app_dir.join("venv").join("bad2.py"),
+            app_dir.join("node_modules").join("bad3.py"),
+            app_dir.join("dist-out").join("bad4.py"),
+            app_dir.join("runtimes").join("bad5.py"),
+            custom_cache.join("tcl").join("WmDefault.py"),
+        ] {
+            fs::create_dir_all(polluted.parent().unwrap()).unwrap();
+            fs::write(polluted, "invalid python syntax ((( \t \n").unwrap();
+        }
+        fs::write(app_dir.join("sibling.py"), "Y = 2\n").unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![custom_cache],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+        })
+        .unwrap();
+
+        let mods: BTreeSet<String> = res.modules.into_iter().map(|m| m.module_name).collect();
+        assert!(mods.contains("app"));
+        assert!(mods.contains("sibling"));
+        assert_eq!(mods.len(), 2, "unexpected modules indexed: {mods:?}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
