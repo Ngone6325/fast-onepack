@@ -1523,7 +1523,7 @@ fn detect_venv_python_version(venv_dir: &Path) -> Option<String> {
     let py = find_venv_python_exe(venv_dir)?;
     let out = Command::new(py)
         .arg("-c")
-        .arg("import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")
+        .arg("import sys, sysconfig; ft = 't' if sysconfig.get_config_var('Py_GIL_DISABLED') == 1 else ''; print(f'{sys.version_info[0]}.{sys.version_info[1]}{ft}')")
         .output()
         .ok()?;
     if !out.status.success() {

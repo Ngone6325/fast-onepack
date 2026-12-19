@@ -9,7 +9,7 @@
 - **零 Python→C 编译后端**：跳过 `gcc`/`cl.exe`/LTO 慢编译，聚焦极速静态分析、依赖收集与并行打包。
 - **双启动器支持（控制台 + Windows GUI 无黑窗）**：
   - `fast-onepack-stub`（控制台子系统）与 `fast-onepack-stubw.exe`（Windows `windows_subsystem = "windows"`，通过 `--windowed` 启用，无控制台弹窗，分离模式下自动兜底空 `stdout`/`stderr`）；
-  - 启动器通过 `libloading` 动态加载 `python3XX.dll` / `libpython3.XX.so` / `libpython3.XX.dylib`（适配 `3.11`/`3.12`/`3.13+` 的 `struct _frozen` 布局），任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
+  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`），任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
 - **零 `python3XX.zip`、零 `sitecustomize`、业务与标准库零 `.py`/`.pyc` 落盘**：
   - 所有标准库、依赖及业务 `.pyc` 字节码统一以 **`zstd`** 压缩保存在 `FOPK` 归档内；
   - 启动前从 `FOPK` 解压 `encodings*` 注入 `PyImport_FrozenModules` 完成解释器冷启，并通过 `PyImport_AppendInittab` 注册纯 Rust 内置模块 `_fast_onepack` 在内存中直接解压加载（支持 PEP 420 命名空间包与混合 `.pyd`/`.so` 包）。

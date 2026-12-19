@@ -17,13 +17,18 @@ const EMBED_BOOT_PY: &str = include_str!("embed_boot.py");
 const PYTHON_API_VERSION: c_int = 1013;
 const METH_O: c_int = 0x0008;
 const METH_NOARGS: c_int = 0x0004;
+const PY_STATICALLY_ALLOCATED_FLAG: u16 = 4;
+const PY_IMMORTAL_REFCNT_LOCAL: u32 = u32::MAX;
+const PY_MOD_GIL_NOT_USED: *mut c_void = ptr::without_provenance_mut(1);
+#[cfg(target_pointer_width = "64")]
+const PY_STATIC_IMMORTAL_INITIAL_REFCNT_314: isize = 0x0005_0000_C000_0000;
 
 #[cfg(windows)]
 type WChar = u16;
 #[cfg(not(windows))]
 type WChar = i32;
 
-// Minimal Stable-ABI CPython structs (unchanged since Python 3.5+).
+// Minimal GIL-enabled CPython structs (`PyObject` 16B, `PyModuleDef_Base` 40B, `PyModuleDef` 104B on 64-bit).
 #[repr(C)]
 struct PyObjectHead {
     ob_refcnt: isize,
@@ -59,6 +64,49 @@ struct PyModuleDef {
     m_free: *mut c_void,
 }
 
+// Free-threaded (`Py_GIL_DISABLED`, Python 3.13t/3.14t/3.15t) CPython structs:
+// `PyObject` 32B, `PyModuleDef_Base` 56B, `PyModuleDef` 120B on 64-bit.
+#[repr(C)]
+struct PyObjectHeadFt {
+    ob_tid: usize,
+    ob_flags: u16,
+    ob_mutex: u8,
+    ob_gc_bits: u8,
+    ob_ref_local: u32,
+    ob_ref_shared: isize,
+    ob_type: *mut c_void,
+}
+
+#[repr(C)]
+struct PyModuleDefBaseFt {
+    ob_base: PyObjectHeadFt,
+    m_init: Option<unsafe extern "C" fn() -> *mut c_void>,
+    m_index: isize,
+    m_copy: *mut c_void,
+}
+
+#[repr(C)]
+struct PyModuleDefFt {
+    m_base: PyModuleDefBaseFt,
+    m_name: *const c_char,
+    m_doc: *const c_char,
+    m_size: isize,
+    m_methods: *mut PyMethodDef,
+    m_slots: *mut c_void,
+    m_traverse: *mut c_void,
+    m_clear: *mut c_void,
+    m_free: *mut c_void,
+}
+
+// Python 3.10 `struct _frozen` (3 fields; negative `size` marks packages).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Frozen310 {
+    name: *const c_char,
+    code: *const u8,
+    size: c_int,
+}
+
 // Python 3.11 & 3.12 `struct _frozen` (5 fields, includes `get_code`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -70,7 +118,7 @@ struct Frozen312 {
     get_code: *mut c_void,
 }
 
-// Python 3.13+ `struct _frozen` (4 fields, `get_code` removed).
+// Python 3.13+ `struct _frozen` (4 fields, `get_code` removed; unchanged on 3.14/3.15/3.14t/3.15t).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Frozen313 {
@@ -172,6 +220,31 @@ static MODULE_DEF: SyncCell<PyModuleDef> = SyncCell(UnsafeCell::new(PyModuleDef 
     m_free: ptr::null_mut(),
 }));
 
+static MODULE_DEF_FT: SyncCell<PyModuleDefFt> = SyncCell(UnsafeCell::new(PyModuleDefFt {
+    m_base: PyModuleDefBaseFt {
+        ob_base: PyObjectHeadFt {
+            ob_tid: 0,
+            ob_flags: PY_STATICALLY_ALLOCATED_FLAG,
+            ob_mutex: 0,
+            ob_gc_bits: 0,
+            ob_ref_local: PY_IMMORTAL_REFCNT_LOCAL,
+            ob_ref_shared: 0,
+            ob_type: ptr::null_mut(),
+        },
+        m_init: None,
+        m_index: 0,
+        m_copy: ptr::null_mut(),
+    },
+    m_name: c"_fast_onepack".as_ptr(),
+    m_doc: c"fast-onepack built-in zstd bytecode importer".as_ptr(),
+    m_size: -1,
+    m_methods: ptr::null_mut(),
+    m_slots: ptr::null_mut(),
+    m_traverse: ptr::null_mut(),
+    m_clear: ptr::null_mut(),
+    m_free: ptr::null_mut(),
+}));
+
 struct PyApi {
     py_set_program_name: unsafe extern "C" fn(*const WChar),
     py_set_python_home: unsafe extern "C" fn(*const WChar),
@@ -182,7 +255,8 @@ struct PyApi {
     py_finalize_ex: unsafe extern "C" fn() -> c_int,
     py_sys_set_argv_ex: unsafe extern "C" fn(c_int, *mut *mut WChar, c_int),
     py_run_simple_string: unsafe extern "C" fn(*const c_char) -> c_int,
-    py_module_create2: unsafe extern "C" fn(*mut PyModuleDef, c_int) -> *mut c_void,
+    py_module_create2: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
+    py_unstable_module_set_gil: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     py_bytes_from_string_and_size: unsafe extern "C" fn(*const c_char, isize) -> *mut c_void,
     py_unicode_from_string_and_size: unsafe extern "C" fn(*const c_char, isize) -> *mut c_void,
     py_unicode_as_utf8: unsafe extern "C" fn(*mut c_void) -> *const c_char,
@@ -204,6 +278,7 @@ unsafe impl Sync for PyApi {}
 struct FrozenStorage {
     _names: Vec<CString>,
     _blobs: Vec<Vec<u8>>,
+    _table310: Vec<Frozen310>,
     _table312: Vec<Frozen312>,
     _table313: Vec<Frozen313>,
 }
@@ -224,6 +299,8 @@ struct StubState {
     site_dir: String,
     runtime_dir: String,
     exit_code: AtomicI32,
+    is_freethreaded: bool,
+    use_immortal_refcnt: bool,
     api: PyApi,
 }
 
@@ -275,9 +352,26 @@ unsafe extern "C" fn pyinit_fast_onepack() -> *mut c_void {
         return ptr::null_mut();
     };
     unsafe {
-        let def = MODULE_DEF.0.get();
-        (*def).m_methods = MODULE_METHODS.0.get() as *mut PyMethodDef;
-        (state.api.py_module_create2)(def, PYTHON_API_VERSION)
+        if state.is_freethreaded {
+            let def = MODULE_DEF_FT.0.get();
+            (*def).m_methods = MODULE_METHODS.0.get() as *mut PyMethodDef;
+            let module = (state.api.py_module_create2)(def as *mut c_void, PYTHON_API_VERSION);
+            if !module.is_null()
+                && let Some(set_gil) = state.api.py_unstable_module_set_gil
+                && set_gil(module, PY_MOD_GIL_NOT_USED) < 0
+            {
+                return ptr::null_mut();
+            }
+            module
+        } else {
+            let def = MODULE_DEF.0.get();
+            #[cfg(target_pointer_width = "64")]
+            if state.use_immortal_refcnt {
+                (*def).m_base.ob_base.ob_refcnt = PY_STATIC_IMMORTAL_INITIAL_REFCNT_314;
+            }
+            (*def).m_methods = MODULE_METHODS.0.get() as *mut PyMethodDef;
+            (state.api.py_module_create2)(def as *mut c_void, PYTHON_API_VERSION)
+        }
     }
 }
 
@@ -406,14 +500,45 @@ unsafe extern "C" fn py_close_splash(_self: *mut c_void, _arg: *mut c_void) -> *
     unsafe { py_return_none(&state.api) }
 }
 
-fn find_libpython_path(runtime_dir: &Path, python_version: &str) -> Result<PathBuf, String> {
-    let mut parts = python_version.split('.');
+fn parse_version_parts(python_version: &str) -> (&str, &str, &'static str) {
+    let trimmed = python_version.trim();
+    let (base, abi) = if let Some(b) = trimmed.strip_suffix('t')
+        && !b.is_empty()
+        && b.bytes().all(|ch| ch.is_ascii_digit() || ch == b'.')
+    {
+        (b, "t")
+    } else {
+        (trimmed, "")
+    };
+    let mut parts = base.split('.');
     let maj = parts.next().unwrap_or("3");
     let min = parts.next().unwrap_or("12");
+    (maj, min, abi)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrozenLayout {
+    V310,
+    V312,
+    V313,
+}
+
+fn frozen_layout_for(major: u32, minor: u32) -> FrozenLayout {
+    if major < 3 || (major == 3 && minor <= 10) {
+        FrozenLayout::V310
+    } else if major == 3 && minor <= 12 {
+        FrozenLayout::V312
+    } else {
+        FrozenLayout::V313
+    }
+}
+
+fn find_libpython_path(runtime_dir: &Path, python_version: &str) -> Result<PathBuf, String> {
+    let (maj, min, abi) = parse_version_parts(python_version);
 
     #[cfg(windows)]
     {
-        let p = runtime_dir.join(format!("python{maj}{min}.dll"));
+        let p = runtime_dir.join(format!("python{maj}{min}{abi}.dll"));
         if p.is_file() {
             return Ok(p);
         }
@@ -424,10 +549,10 @@ fn find_libpython_path(runtime_dir: &Path, python_version: &str) -> Result<PathB
         let candidates = [
             runtime_dir
                 .join("lib")
-                .join(format!("libpython{maj}.{min}.dylib")),
+                .join(format!("libpython{maj}.{min}{abi}.dylib")),
             runtime_dir
                 .join("lib")
-                .join(format!("libpython{maj}.{min}.so")),
+                .join(format!("libpython{maj}.{min}{abi}.so")),
         ];
         for c in candidates {
             if c.is_file() {
@@ -444,10 +569,10 @@ fn find_libpython_path(runtime_dir: &Path, python_version: &str) -> Result<PathB
         let candidates = [
             runtime_dir
                 .join("lib")
-                .join(format!("libpython{maj}.{min}.so.1.0")),
+                .join(format!("libpython{maj}.{min}{abi}.so.1.0")),
             runtime_dir
                 .join("lib")
-                .join(format!("libpython{maj}.{min}.so")),
+                .join(format!("libpython{maj}.{min}{abi}.so")),
         ];
         for c in candidates {
             if c.is_file() {
@@ -527,8 +652,15 @@ unsafe fn load_api(lib: &Library) -> Result<PyApi, String> {
         ),
         py_module_create2: sym!(
             b"PyModule_Create2\0",
-            unsafe extern "C" fn(*mut PyModuleDef, c_int) -> *mut c_void
+            unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void
         ),
+        py_unstable_module_set_gil: unsafe {
+            lib.get::<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>(
+                b"PyUnstable_Module_SetGIL\0",
+            )
+        }
+        .ok()
+        .map(|s| *s),
         py_bytes_from_string_and_size: sym!(
             b"PyBytes_FromStringAndSize\0",
             unsafe extern "C" fn(*const c_char, isize) -> *mut c_void
@@ -570,18 +702,36 @@ fn set_optional_flag(lib: &Library, name: &[u8], val: c_int) {
     }
 }
 
-/// Prepend `encodings` and `encodings.*` raw marshaled bytecode into `PyImport_FrozenModules`
-/// so `Py_InitializeEx(0)` boots with ZERO `.py` files and ZERO `python3XX.zip` on disk.
+fn is_bootstrap_frozen_module(name: &str, layout: FrozenLayout) -> bool {
+    name == "encodings"
+        || name.starts_with("encodings.")
+        // Python 3.11+ freezes `abc`, `codecs`, and `io` in core CPython; 3.10 does not.
+        || (layout == FrozenLayout::V310 && matches!(name, "abc" | "codecs" | "io"))
+}
+
+/// Prepend `encodings` and `encodings.*` (plus `abc`, `codecs`, `io` on Python 3.10) raw marshaled
+/// bytecode into `PyImport_FrozenModules` so `Py_InitializeEx(0)` boots with ZERO `.py` files and
+/// ZERO `python3XX.zip` on disk.
 fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
-    let mut ver_parts = state.reader.manifest.python_version.split('.');
-    let major: u32 = ver_parts.next().and_then(|s| s.parse().ok()).unwrap_or(3);
-    let minor: u32 = ver_parts.next().and_then(|s| s.parse().ok()).unwrap_or(12);
-    let use_313_layout = major > 3 || (major == 3 && minor >= 13);
+    let (maj_s, min_s, _) = parse_version_parts(&state.reader.manifest.python_version);
+    let major: u32 = maj_s.parse().unwrap_or(3);
+    let minor: u32 = min_s.parse().unwrap_or(12);
+    let layout = frozen_layout_for(major, minor);
+
+    if layout == FrozenLayout::V310 {
+        for req in ["abc", "codecs", "io"] {
+            if !state.bytecode_map.contains_key(req) {
+                return Err(format!(
+                    "missing required Python 3.10 bootstrap module: {req}"
+                ));
+            }
+        }
+    }
 
     let mut enc_entries: Vec<(&str, &ArchiveEntry)> = state
         .bytecode_map
         .iter()
-        .filter(|(name, _)| *name == "encodings" || name.starts_with("encodings."))
+        .filter(|(name, _)| is_bootstrap_frozen_module(name, layout))
         .map(|(n, e)| (n.as_str(), e))
         .collect();
     enc_entries.sort_unstable_by_key(|(n, _)| *n);
@@ -611,74 +761,111 @@ fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
     let mut storage = FrozenStorage {
         _names: names,
         _blobs: blobs,
+        _table310: Vec::new(),
         _table312: Vec::new(),
         _table313: Vec::new(),
     };
 
     unsafe {
         let orig_ptr = *state.api.py_import_frozen_modules_ptr;
-        if use_313_layout {
-            let mut table = Vec::with_capacity(storage._names.len() + 64);
-            for ((name, blob), is_pkg) in storage
-                ._names
-                .iter()
-                .zip(storage._blobs.iter())
-                .zip(is_pkgs.iter())
-            {
-                table.push(Frozen313 {
-                    name: name.as_ptr(),
-                    code: blob.as_ptr(),
-                    size: blob.len() as c_int,
-                    is_package: *is_pkg,
+        match layout {
+            FrozenLayout::V310 => {
+                let mut table = Vec::with_capacity(storage._names.len() + 64);
+                for ((name, blob), is_pkg) in storage
+                    ._names
+                    .iter()
+                    .zip(storage._blobs.iter())
+                    .zip(is_pkgs.iter())
+                {
+                    let raw_size = blob.len() as c_int;
+                    table.push(Frozen310 {
+                        name: name.as_ptr(),
+                        code: blob.as_ptr(),
+                        size: if *is_pkg != 0 { -raw_size } else { raw_size },
+                    });
+                }
+                let mut cur = orig_ptr as *const Frozen310;
+                while !cur.is_null() && !(*cur).name.is_null() {
+                    table.push(*cur);
+                    cur = cur.add(1);
+                }
+                table.push(Frozen310 {
+                    name: ptr::null(),
+                    code: ptr::null(),
+                    size: 0,
                 });
+                storage._table310 = table;
+                let _ = FROZEN_STORAGE.set(storage);
+                let stored = FROZEN_STORAGE.get().unwrap();
+                *state.api.py_import_frozen_modules_ptr =
+                    stored._table310.as_ptr() as *const c_void;
             }
-            let mut cur = orig_ptr as *const Frozen313;
-            while !cur.is_null() && !(*cur).name.is_null() {
-                table.push(*cur);
-                cur = cur.add(1);
-            }
-            table.push(Frozen313 {
-                name: ptr::null(),
-                code: ptr::null(),
-                size: 0,
-                is_package: 0,
-            });
-            storage._table313 = table;
-            let _ = FROZEN_STORAGE.set(storage);
-            let stored = FROZEN_STORAGE.get().unwrap();
-            *state.api.py_import_frozen_modules_ptr = stored._table313.as_ptr() as *const c_void;
-        } else {
-            let mut table = Vec::with_capacity(storage._names.len() + 64);
-            for ((name, blob), is_pkg) in storage
-                ._names
-                .iter()
-                .zip(storage._blobs.iter())
-                .zip(is_pkgs.iter())
-            {
+            FrozenLayout::V312 => {
+                let mut table = Vec::with_capacity(storage._names.len() + 64);
+                for ((name, blob), is_pkg) in storage
+                    ._names
+                    .iter()
+                    .zip(storage._blobs.iter())
+                    .zip(is_pkgs.iter())
+                {
+                    table.push(Frozen312 {
+                        name: name.as_ptr(),
+                        code: blob.as_ptr(),
+                        size: blob.len() as c_int,
+                        is_package: *is_pkg,
+                        get_code: ptr::null_mut(),
+                    });
+                }
+                let mut cur = orig_ptr as *const Frozen312;
+                while !cur.is_null() && !(*cur).name.is_null() {
+                    table.push(*cur);
+                    cur = cur.add(1);
+                }
                 table.push(Frozen312 {
-                    name: name.as_ptr(),
-                    code: blob.as_ptr(),
-                    size: blob.len() as c_int,
-                    is_package: *is_pkg,
+                    name: ptr::null(),
+                    code: ptr::null(),
+                    size: 0,
+                    is_package: 0,
                     get_code: ptr::null_mut(),
                 });
+                storage._table312 = table;
+                let _ = FROZEN_STORAGE.set(storage);
+                let stored = FROZEN_STORAGE.get().unwrap();
+                *state.api.py_import_frozen_modules_ptr =
+                    stored._table312.as_ptr() as *const c_void;
             }
-            let mut cur = orig_ptr as *const Frozen312;
-            while !cur.is_null() && !(*cur).name.is_null() {
-                table.push(*cur);
-                cur = cur.add(1);
+            FrozenLayout::V313 => {
+                let mut table = Vec::with_capacity(storage._names.len() + 64);
+                for ((name, blob), is_pkg) in storage
+                    ._names
+                    .iter()
+                    .zip(storage._blobs.iter())
+                    .zip(is_pkgs.iter())
+                {
+                    table.push(Frozen313 {
+                        name: name.as_ptr(),
+                        code: blob.as_ptr(),
+                        size: blob.len() as c_int,
+                        is_package: *is_pkg,
+                    });
+                }
+                let mut cur = orig_ptr as *const Frozen313;
+                while !cur.is_null() && !(*cur).name.is_null() {
+                    table.push(*cur);
+                    cur = cur.add(1);
+                }
+                table.push(Frozen313 {
+                    name: ptr::null(),
+                    code: ptr::null(),
+                    size: 0,
+                    is_package: 0,
+                });
+                storage._table313 = table;
+                let _ = FROZEN_STORAGE.set(storage);
+                let stored = FROZEN_STORAGE.get().unwrap();
+                *state.api.py_import_frozen_modules_ptr =
+                    stored._table313.as_ptr() as *const c_void;
             }
-            table.push(Frozen312 {
-                name: ptr::null(),
-                code: ptr::null(),
-                size: 0,
-                is_package: 0,
-                get_code: ptr::null_mut(),
-            });
-            storage._table312 = table;
-            let _ = FROZEN_STORAGE.set(storage);
-            let stored = FROZEN_STORAGE.get().unwrap();
-            *state.api.py_import_frozen_modules_ptr = stored._table312.as_ptr() as *const c_void;
         }
     }
     Ok(())
@@ -797,6 +984,12 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     }
     let manifest_json = serde_json::to_string(&reader.manifest)?;
 
+    let (maj_s, min_s, ver_abi) = parse_version_parts(&reader.manifest.python_version);
+    let major: u32 = maj_s.parse().unwrap_or(3);
+    let minor: u32 = min_s.parse().unwrap_or(12);
+    let is_freethreaded = ver_abi == "t" || api.py_unstable_module_set_gil.is_some();
+    let use_immortal_refcnt = major > 3 || (major == 3 && minor >= 14);
+
     let _ = STATE.set(StubState {
         reader,
         archive_file: Mutex::new(archive_file),
@@ -809,6 +1002,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         site_dir: site_dir.to_string_lossy().into_owned(),
         runtime_dir: runtime_dir.to_string_lossy().into_owned(),
         exit_code: AtomicI32::new(0),
+        is_freethreaded,
+        use_immortal_refcnt,
         api,
     });
     let state = STATE.get().unwrap();
@@ -881,9 +1076,61 @@ mod tests {
     #[test]
     fn frozen_struct_sizes_match_cpython_abi() {
         let ptr_sz = std::mem::size_of::<*const u8>();
-        // On 64-bit, `size: c_int` (4B) + `is_package: c_int` (4B) pack into 8 bytes.
+        // On 64-bit, `size: c_int` (4B) has 4B tail pad in `Frozen310` (24B);
+        // `size: c_int` + `is_package: c_int` pack into 8B in `Frozen312` (32B) and `Frozen313` (24B).
+        assert_eq!(std::mem::size_of::<Frozen310>(), ptr_sz * 2 + 8);
         assert_eq!(std::mem::size_of::<Frozen312>(), ptr_sz * 2 + 8 + ptr_sz);
         assert_eq!(std::mem::size_of::<Frozen313>(), ptr_sz * 2 + 8);
+
+        assert_eq!(frozen_layout_for(3, 10), FrozenLayout::V310);
+        assert_eq!(frozen_layout_for(3, 11), FrozenLayout::V312);
+        assert_eq!(frozen_layout_for(3, 12), FrozenLayout::V312);
+        assert_eq!(frozen_layout_for(3, 13), FrozenLayout::V313);
+        assert_eq!(frozen_layout_for(3, 14), FrozenLayout::V313);
+        assert_eq!(frozen_layout_for(3, 15), FrozenLayout::V313);
+
+        for name in ["encodings", "encodings.utf_8", "abc", "codecs", "io"] {
+            assert!(
+                is_bootstrap_frozen_module(name, FrozenLayout::V310),
+                "expected {name} frozen on 3.10"
+            );
+        }
+        assert!(!is_bootstrap_frozen_module("os", FrozenLayout::V310));
+        assert!(is_bootstrap_frozen_module("encodings", FrozenLayout::V312));
+        assert!(is_bootstrap_frozen_module(
+            "encodings.utf_8",
+            FrozenLayout::V313
+        ));
+        assert!(!is_bootstrap_frozen_module("codecs", FrozenLayout::V312));
+        assert!(!is_bootstrap_frozen_module("io", FrozenLayout::V313));
+        assert!(!is_bootstrap_frozen_module("abc", FrozenLayout::V313));
+    }
+
+    #[test]
+    fn module_def_struct_layouts_match_gil_and_freethreaded_abi() {
+        assert_eq!(std::mem::size_of::<PyMethodDef>(), 32);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<PyObjectHead>(), 16);
+            assert_eq!(std::mem::size_of::<PyModuleDefBase>(), 40);
+            assert_eq!(std::mem::size_of::<PyModuleDef>(), 104);
+
+            assert_eq!(std::mem::size_of::<PyObjectHeadFt>(), 32);
+            assert_eq!(std::mem::offset_of!(PyObjectHeadFt, ob_tid), 0);
+            assert_eq!(std::mem::offset_of!(PyObjectHeadFt, ob_flags), 8);
+            assert_eq!(std::mem::offset_of!(PyObjectHeadFt, ob_mutex), 10);
+            assert_eq!(std::mem::offset_of!(PyObjectHeadFt, ob_gc_bits), 11);
+            assert_eq!(std::mem::offset_of!(PyObjectHeadFt, ob_ref_local), 12);
+            assert_eq!(std::mem::offset_of!(PyObjectHeadFt, ob_ref_shared), 16);
+            assert_eq!(std::mem::offset_of!(PyObjectHeadFt, ob_type), 24);
+
+            assert_eq!(std::mem::size_of::<PyModuleDefBaseFt>(), 56);
+            assert_eq!(std::mem::offset_of!(PyModuleDefBaseFt, m_init), 32);
+            assert_eq!(std::mem::offset_of!(PyModuleDefBaseFt, m_index), 40);
+            assert_eq!(std::mem::offset_of!(PyModuleDefBaseFt, m_copy), 48);
+
+            assert_eq!(std::mem::size_of::<PyModuleDefFt>(), 120);
+        }
     }
 
     #[test]
@@ -892,18 +1139,76 @@ mod tests {
             std::env::temp_dir().join(format!("fast-onepack-stub-lib-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        assert!(find_libpython_path(&tmp, "3.12.16").is_err());
 
-        #[cfg(windows)]
-        let expected = tmp.join("python312.dll");
-        #[cfg(target_os = "macos")]
-        let expected = tmp.join("lib").join("libpython3.12.dylib");
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        let expected = tmp.join("lib").join("libpython3.12.so.1.0");
+        for (ver, win_name, mac_name, linux_name) in [
+            (
+                "3.10.22",
+                "python310.dll",
+                "libpython3.10.dylib",
+                "libpython3.10.so.1.0",
+            ),
+            (
+                "3.12.16",
+                "python312.dll",
+                "libpython3.12.dylib",
+                "libpython3.12.so.1.0",
+            ),
+            (
+                "3.14.11",
+                "python314.dll",
+                "libpython3.14.dylib",
+                "libpython3.14.so.1.0",
+            ),
+            (
+                "3.14.11t",
+                "python314t.dll",
+                "libpython3.14t.dylib",
+                "libpython3.14t.so.1.0",
+            ),
+            (
+                "3.15.3",
+                "python315.dll",
+                "libpython3.15.dylib",
+                "libpython3.15.so.1.0",
+            ),
+            (
+                "3.15.3t",
+                "python315t.dll",
+                "libpython3.15t.dylib",
+                "libpython3.15t.so.1.0",
+            ),
+        ] {
+            let sub = tmp.join(ver);
+            std::fs::create_dir_all(&sub).unwrap();
+            assert!(find_libpython_path(&sub, ver).is_err());
 
-        std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
-        std::fs::write(&expected, b"stub").unwrap();
-        assert_eq!(find_libpython_path(&tmp, "3.12.16").unwrap(), expected);
+            #[cfg(windows)]
+            let expected = sub.join(win_name);
+            #[cfg(target_os = "macos")]
+            let expected = sub.join("lib").join(mac_name);
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            let expected = sub.join("lib").join(linux_name);
+
+            #[cfg(not(windows))]
+            let _ = win_name;
+            #[cfg(not(target_os = "macos"))]
+            let _ = mac_name;
+            #[cfg(any(windows, target_os = "macos"))]
+            let _ = linux_name;
+
+            std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+            std::fs::write(&expected, b"stub").unwrap();
+            assert_eq!(find_libpython_path(&sub, ver).unwrap(), expected);
+        }
+
+        // Ensure `3.15.3` never picks `python3t.dll` and `3.14.11t` never falls back to `python314.dll`.
+        let iso = tmp.join("iso");
+        std::fs::create_dir_all(&iso).unwrap();
+        std::fs::write(iso.join("python3t.dll"), b"stub").unwrap();
+        std::fs::write(iso.join("python314.dll"), b"stub").unwrap();
+        assert!(find_libpython_path(&iso, "3.15.3").is_err());
+        assert!(find_libpython_path(&iso, "3.14.11t").is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

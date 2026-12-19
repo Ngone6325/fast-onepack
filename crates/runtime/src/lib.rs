@@ -14,6 +14,57 @@ use walkdir::WalkDir;
 const PBS_REPO: &str = "astral-sh/python-build-standalone";
 /// Verified fallback release tag if GitHub API lookup is unavailable or rate-limited.
 pub const DEFAULT_FALLBACK_TAG: &str = "20261215";
+/// Last `python-build-standalone` release tag containing Python 3.10 builds.
+pub const DEFAULT_PY310_FALLBACK_TAG: &str = "20261009";
+
+/// Split a Python version string like `"3.14t"` or `"3.14.11t"` into `("3.14", "t")`
+/// or `("3.14.11", "t")`; regular builds return `(trimmed, "")`.
+pub fn split_python_version_abi(version: &str) -> (&str, &'static str) {
+    let trimmed = version.trim();
+    if let Some(base) = trimmed.strip_suffix('t')
+        && !base.is_empty()
+        && base.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        (base, "t")
+    } else {
+        (trimmed, "")
+    }
+}
+
+fn version_matches_request(candidate: &str, requested: &str) -> bool {
+    let (cand_base, cand_abi) = split_python_version_abi(candidate);
+    let (req_base, req_abi) = split_python_version_abi(requested);
+    if cand_abi != req_abi {
+        return false;
+    }
+    if req_base.split('.').count() >= 3 {
+        cand_base == req_base
+    } else {
+        cand_base == req_base || cand_base.starts_with(&format!("{req_base}."))
+    }
+}
+
+fn version_sort_key(version: &str) -> (u32, u32, u32, &'static str) {
+    let (base, abi) = split_python_version_abi(version);
+    let mut parts = base.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
+    let maj = parts.next().unwrap_or(0);
+    let min = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (maj, min, patch, abi)
+}
+
+fn is_py310_request(requested: &str) -> bool {
+    let (base, abi) = split_python_version_abi(requested);
+    abi.is_empty() && (base == "3.10" || base.starts_with("3.10."))
+}
+
+fn default_fallback_tag_for(requested: &str) -> &'static str {
+    if is_py310_request(requested) {
+        DEFAULT_PY310_FALLBACK_TAG
+    } else {
+        DEFAULT_FALLBACK_TAG
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -118,22 +169,29 @@ impl ResolvedRuntime {
         self.root_dir.join(&self.python_rel_exe)
     }
 
+    /// ABI suffix (`"t"` for free-threaded builds, `""` for standard builds).
+    pub fn abi_suffix(&self) -> &'static str {
+        split_python_version_abi(&self.python_version).1
+    }
+
     pub fn major_minor(&self) -> String {
-        let parts: Vec<&str> = self.python_version.split('.').collect();
+        let (base, abi) = split_python_version_abi(&self.python_version);
+        let parts: Vec<&str> = base.split('.').collect();
         if parts.len() >= 2 {
-            format!("{}.{}", parts[0], parts[1])
+            format!("{}.{}{abi}", parts[0], parts[1])
         } else {
-            self.python_version.clone()
+            format!("{base}{abi}")
         }
     }
 
-    /// Compact major+minor tag, e.g. `"312"` for Python 3.12.16.
+    /// Compact major+minor(+ABI) tag, e.g. `"312"` for Python 3.12.16 or `"314t"` for 3.14.11t.
     pub fn compact_version(&self) -> String {
-        let parts: Vec<&str> = self.python_version.split('.').collect();
+        let (base, abi) = split_python_version_abi(&self.python_version);
+        let parts: Vec<&str> = base.split('.').collect();
         if parts.len() >= 2 {
-            format!("{}{}", parts[0], parts[1])
+            format!("{}{}{abi}", parts[0], parts[1])
         } else {
-            self.python_version.replace('.', "")
+            format!("{}{abi}", base.replace('.', ""))
         }
     }
 
@@ -352,13 +410,18 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
-/// Known exact versions inside the verified fallback release tag (`20261215`).
+/// Known exact versions inside the verified fallback release tags (`20261215`, and `20261009` for `3.10`).
 fn fallback_full_version(requested: &str) -> Option<&'static str> {
     match requested.trim() {
+        "3.10" => Some("3.10.22"),
         "3.11" => Some("3.11.18"),
         "3.12" => Some("3.12.16"),
         "3.13" => Some("3.13.18"),
-        v if v.split('.').count() == 3 => None,
+        "3.13t" => Some("3.13.18t"),
+        "3.14" => Some("3.14.11"),
+        "3.14t" => Some("3.14.11t"),
+        "3.15" => Some("3.15.3"),
+        "3.15t" => Some("3.15.3t"),
         _ => None,
     }
 }
@@ -485,16 +548,15 @@ fn find_cached_runtime(
         {
             continue;
         }
-        let matches = if req.split('.').count() >= 3 {
-            ver == req
-        } else {
-            ver == req || ver.starts_with(&format!("{req}."))
-        };
+        let matches = version_matches_request(ver, req);
         if matches {
             candidates.push((ver.to_string(), tag.to_string(), path));
         }
     }
-    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    candidates.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| version_sort_key(&b.0).cmp(&version_sort_key(&a.0)))
+    });
     candidates
         .into_iter()
         .next()
@@ -508,7 +570,12 @@ fn find_cached_runtime(
 }
 
 fn resolve_release_asset(opts: &FetchOptions) -> Result<(String, String, String, String)> {
-    let api_url = match &opts.release_tag {
+    // PBS dropped Python 3.10 after tag `20261009`, so pin untagged 3.10 lookups there directly.
+    let effective_tag = opts
+        .release_tag
+        .as_deref()
+        .or_else(|| is_py310_request(&opts.python_version).then_some(DEFAULT_PY310_FALLBACK_TAG));
+    let api_url = match effective_tag {
         Some(tag) => format!("https://api.github.com/repos/{PBS_REPO}/releases/tags/{tag}"),
         None => format!("https://api.github.com/repos/{PBS_REPO}/releases/latest"),
     };
@@ -521,8 +588,13 @@ fn resolve_release_asset(opts: &FetchOptions) -> Result<(String, String, String,
     if let Ok(resp) = api_res
         && let Ok(release) = resp.into_json::<GithubRelease>()
     {
-        let suffix = format!("-{}-install_only_stripped.tar.gz", opts.target);
         let req = opts.python_version.trim();
+        let (_, req_abi) = split_python_version_abi(req);
+        let suffix = if req_abi == "t" {
+            format!("-{}-freethreaded-install_only_stripped.tar.gz", opts.target)
+        } else {
+            format!("-{}-install_only_stripped.tar.gz", opts.target)
+        };
         let mut matched: Vec<(&GithubAsset, String)> = release
             .assets
             .iter()
@@ -531,15 +603,10 @@ fn resolve_release_asset(opts: &FetchOptions) -> Result<(String, String, String,
                     return None;
                 }
                 let (ver, _) = parse_pbs_filename(&asset.name)?;
-                let ok = if req.split('.').count() >= 3 {
-                    ver == req
-                } else {
-                    ver == req || ver.starts_with(&format!("{req}."))
-                };
-                ok.then_some((asset, ver))
+                version_matches_request(&ver, req).then_some((asset, ver))
             })
             .collect();
-        matched.sort_by(|a, b| b.1.cmp(&a.1));
+        matched.sort_by(|a, b| version_sort_key(&b.1).cmp(&version_sort_key(&a.1)));
         if let Some((asset, ver)) = matched.into_iter().next() {
             return Ok((
                 release.tag_name,
@@ -559,19 +626,21 @@ fn resolve_release_asset(opts: &FetchOptions) -> Result<(String, String, String,
     let tag = opts
         .release_tag
         .clone()
-        .unwrap_or_else(|| DEFAULT_FALLBACK_TAG.to_string());
+        .unwrap_or_else(|| default_fallback_tag_for(&opts.python_version).to_string());
     let ver = fallback_full_version(&opts.python_version)
         .map(str::to_string)
         .unwrap_or_else(|| opts.python_version.trim().to_string());
-    if ver.split('.').count() < 3 {
+    let (ver_base, ver_abi) = split_python_version_abi(&ver);
+    if ver_base.split('.').count() < 3 {
         return Err(RuntimeError::AssetNotFound {
             version: opts.python_version.clone(),
             target: opts.target.clone(),
             tag,
         });
     }
+    let flavor = if ver_abi == "t" { "-freethreaded" } else { "" };
     let asset_name = format!(
-        "cpython-{ver}+{tag}-{}-install_only_stripped.tar.gz",
+        "cpython-{ver_base}+{tag}-{}{flavor}-install_only_stripped.tar.gz",
         opts.target
     );
     let url = format!("https://github.com/{PBS_REPO}/releases/download/{tag}/{asset_name}");
@@ -628,12 +697,22 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Parse `cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz`.
+/// Parse `cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz` or
+/// free-threaded `cpython-3.14.11+20261215-x86_64-pc-windows-msvc-freethreaded-install_only_stripped.tar.gz`
+/// (returning `"3.14.11t"` for free-threaded archives).
 pub fn parse_pbs_filename(name: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix("cpython-")?;
     let (ver, after_plus) = rest.split_once('+')?;
-    let (tag, _) = after_plus.split_once('-')?;
-    Some((ver.to_string(), tag.to_string()))
+    let (tag, flavor) = after_plus.split_once('-')?;
+    let is_freethreaded = flavor.contains("-freethreaded-")
+        || flavor.contains("-freethreaded+")
+        || flavor.ends_with("-freethreaded");
+    let version = if is_freethreaded && !ver.ends_with('t') {
+        format!("{ver}t")
+    } else {
+        ver.to_string()
+    };
+    Some((version, tag.to_string()))
 }
 
 fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path) -> Result<()> {
@@ -1089,10 +1168,12 @@ with open(out_path, "w", encoding="utf-8") as out:
         Some(allowed) => allowed.len().min(total_rows),
         None => total_rows,
     });
+    let is_py310 = runtime.major_minor() == "3.10";
     for row in rows {
         if let Some(allowed) = allowed_modules
             && row.module != "encodings"
             && !row.module.starts_with("encodings.")
+            && !(is_py310 && matches!(row.module.as_str(), "abc" | "codecs" | "io"))
             && !allowed.contains(&row.module)
         {
             continue;
@@ -1445,6 +1526,60 @@ mod tests {
         .unwrap();
         assert_eq!(v, "3.12.16");
         assert_eq!(t, "20261215");
+
+        let (v310, t310) = parse_pbs_filename(
+            "cpython-3.10.22+20261009-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(v310, "3.10.22");
+        assert_eq!(t310, "20261009");
+
+        let (v314t, t314t) = parse_pbs_filename(
+            "cpython-3.14.11+20261215-x86_64-pc-windows-msvc-freethreaded-install_only_stripped.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(v314t, "3.14.11t");
+        assert_eq!(t314t, "20261215");
+
+        let (v315t, t315t) = parse_pbs_filename(
+            "cpython-3.15.3+20261215-aarch64-apple-darwin-freethreaded-install_only_stripped.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(v315t, "3.15.3t");
+        assert_eq!(t315t, "20261215");
+
+        let (vfull, tfull) = parse_pbs_filename(
+            "cpython-3.14.10+20261215-x86_64-pc-windows-msvc-freethreaded+pgo-full.tar.zst",
+        )
+        .unwrap();
+        assert_eq!(vfull, "3.14.10t");
+        assert_eq!(tfull, "20261215");
+    }
+
+    #[test]
+    fn split_abi_fallbacks_and_version_matching_isolate_freethreaded() {
+        assert_eq!(split_python_version_abi("3.14"), ("3.14", ""));
+        assert_eq!(split_python_version_abi("3.14t"), ("3.14", "t"));
+        assert_eq!(split_python_version_abi("3.14.11t"), ("3.14.11", "t"));
+        assert_eq!(default_fallback_tag_for("3.10"), "20261009");
+        assert_eq!(default_fallback_tag_for("3.10.22"), "20261009");
+        assert_eq!(default_fallback_tag_for("3.14"), "20261215");
+        assert_eq!(default_fallback_tag_for("3.14t"), "20261215");
+        assert_eq!(default_fallback_tag_for("3.15t"), "20261215");
+        assert_eq!(fallback_full_version("3.10"), Some("3.10.22"));
+        assert_eq!(fallback_full_version("3.14"), Some("3.14.11"));
+        assert_eq!(fallback_full_version("3.14t"), Some("3.14.11t"));
+        assert_eq!(fallback_full_version("3.15"), Some("3.15.3"));
+        assert_eq!(fallback_full_version("3.15t"), Some("3.15.3t"));
+        assert_eq!(fallback_full_version("3.10t"), None);
+
+        assert!(version_matches_request("3.14.11", "3.14"));
+        assert!(!version_matches_request("3.14.11t", "3.14"));
+        assert!(version_matches_request("3.14.11t", "3.14t"));
+        assert!(!version_matches_request("3.14.11", "3.14t"));
+        assert!(version_matches_request("3.14.11t", "3.14.11t"));
+        assert!(!version_matches_request("3.14.10t", "3.14.11t"));
+        assert!(version_matches_request("3.10.22", "3.10"));
     }
 
     #[test]
@@ -1627,6 +1762,88 @@ mod tests {
             mac.stdlib_dir(),
             PathBuf::from("rt").join("lib").join("python3.12")
         );
+
+        let win_310 = ResolvedRuntime {
+            python_version: "3.10.22".into(),
+            release_tag: "20261009".into(),
+            target: "x86_64-pc-windows-msvc".into(),
+            root_dir: PathBuf::from("rt"),
+            python_rel_exe: "python.exe".into(),
+        };
+        assert_eq!(win_310.abi_suffix(), "");
+        assert_eq!(win_310.major_minor(), "3.10");
+        assert_eq!(win_310.compact_version(), "310");
+        assert_eq!(win_310.stdlib_zip_rel_path(), "python310.zip");
+
+        let win_314t = ResolvedRuntime {
+            python_version: "3.14.11t".into(),
+            release_tag: "20261215".into(),
+            target: "x86_64-pc-windows-msvc".into(),
+            root_dir: PathBuf::from("rt"),
+            python_rel_exe: "python.exe".into(),
+        };
+        assert_eq!(win_314t.abi_suffix(), "t");
+        assert_eq!(win_314t.major_minor(), "3.14t");
+        assert_eq!(win_314t.compact_version(), "314t");
+        assert_eq!(win_314t.stdlib_zip_rel_path(), "python314t.zip");
+
+        let linux_315t = ResolvedRuntime {
+            python_version: "3.15.3t".into(),
+            release_tag: "20261215".into(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            root_dir: PathBuf::from("rt"),
+            python_rel_exe: "bin/python3".into(),
+        };
+        assert_eq!(linux_315t.abi_suffix(), "t");
+        assert_eq!(linux_315t.stdlib_zip_rel_path(), "lib/python315t.zip");
+        assert_eq!(
+            linux_315t.stdlib_dir(),
+            PathBuf::from("rt").join("lib").join("python3.15t")
+        );
+    }
+
+    #[test]
+    fn trim_handles_310_and_freethreaded_layouts() {
+        let default_trim = RuntimeTrimOptions::default();
+        assert!(should_trim_runtime_path("lib/python3.10/test/foo.py"));
+        assert!(should_trim_runtime_path("lib/python3.14t/test/foo.py"));
+        assert!(should_trim_runtime_path("lib/python3.15t/idlelib/a.py"));
+        assert!(should_trim_runtime_path_embedded(
+            "lib/python3.14t/os.py",
+            default_trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "lib/python3.15t/lib-dynload/_ssl.cpython-315t-x86_64-linux-gnu.so",
+            default_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/python3.15t/lib-dynload/_ssl.cpython-315t-x86_64-linux-gnu.so",
+            RuntimeTrimOptions::keep_all()
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "python310.dll",
+            default_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "python314t.dll",
+            default_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "python315t.dll",
+            default_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/libpython3.14t.so.1.0",
+            default_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/libpython3.15t.dylib",
+            default_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "DLLs/python314t.dll",
+            default_trim
+        ));
     }
 
     #[test]
@@ -1641,7 +1858,14 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("fast-onepack-rt-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        for dir in ["3.12.10+20260101", "3.12.16+20261215", "3.13.1+20261215"] {
+        for dir in [
+            "3.12.10+20260101",
+            "3.12.16+20261215",
+            "3.13.1+20261215",
+            "3.14.9+20261215",
+            "3.14.11+20261215",
+            "3.14.11t+20261215",
+        ] {
             let p = tmp.join(dir);
             fs::create_dir_all(&p).unwrap();
             fs::write(p.join(".ready"), b"ok").unwrap();
@@ -1657,6 +1881,14 @@ mod tests {
 
         let exact = find_cached_runtime(&tmp, "3.13.1", None, "x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(exact.python_version, "3.13.1");
+
+        let gil_314 = find_cached_runtime(&tmp, "3.14", None, "x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(gil_314.python_version, "3.14.11");
+        assert_eq!(gil_314.abi_suffix(), "");
+
+        let ft_314 = find_cached_runtime(&tmp, "3.14t", None, "x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(ft_314.python_version, "3.14.11t");
+        assert_eq!(ft_314.abi_suffix(), "t");
 
         assert!(find_cached_runtime(&tmp, "3.11", None, "x86_64-unknown-linux-gnu").is_none());
         let _ = fs::remove_dir_all(&tmp);

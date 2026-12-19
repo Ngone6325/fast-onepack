@@ -272,7 +272,11 @@ class FastOnepackLoader:
         pkg_rel = _dirname(self._rel_py_path)
         if pkg_rel in _VIRTUAL_CHILDREN:
             return _VirtualResourceReader(pkg_rel, self._site_dir)
-        from importlib.resources.readers import FileReader
+        try:
+            from importlib.resources.readers import FileReader
+        except ImportError:
+            # Python 3.10 lacks `importlib.resources.readers`; reuse disk-backed virtual reader.
+            return _VirtualResourceReader(pkg_rel, self._site_dir)
 
         return FileReader(self)
 
