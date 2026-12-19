@@ -88,6 +88,16 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
         "cryptography.toml",
         include_str!("../../../rules/cryptography.toml"),
     ),
+    (
+        "greenlet.toml",
+        include_str!("../../../rules/greenlet.toml"),
+    ),
+    ("tzdata.toml", include_str!("../../../rules/tzdata.toml")),
+    (
+        "sqlalchemy.toml",
+        include_str!("../../../rules/sqlalchemy.toml"),
+    ),
+    ("pywin32.toml", include_str!("../../../rules/pywin32.toml")),
 ];
 
 /// Load all built-in declarative rules compiled into the binary.
@@ -181,6 +191,64 @@ mod tests {
                 .iter()
                 .any(|d| d == "cryptography.libs")
         );
+
+        let greenlet = rules.iter().find(|r| r.name == "greenlet").unwrap();
+        assert_eq!(greenlet.triggers, vec!["greenlet"]);
+        assert_eq!(greenlet.exclude_modules, vec!["greenlet.tests"]);
+        assert_eq!(greenlet.exclude_asset_prefixes, vec!["greenlet/tests/"]);
+
+        let tzdata = rules.iter().find(|r| r.name == "tzdata").unwrap();
+        for t in ["tzdata", "tzlocal", "apscheduler", "zoneinfo"] {
+            assert!(tzdata.triggers.iter().any(|x| x == t));
+        }
+        assert_eq!(tzdata.include_packages, vec!["tzdata"]);
+        assert_eq!(tzdata.include_dist_info, vec!["tzdata"]);
+
+        let sqlalchemy = rules.iter().find(|r| r.name == "sqlalchemy").unwrap();
+        assert_eq!(sqlalchemy.triggers, vec!["sqlalchemy"]);
+        for h in [
+            "sqlalchemy.dialects.sqlite",
+            "sqlalchemy.dialects.sqlite.pysqlite",
+            "sqlalchemy.dialects.sqlite.aiosqlite",
+            "aiosqlite",
+            "greenlet",
+        ] {
+            assert!(sqlalchemy.hidden_imports.iter().any(|x| x == h));
+        }
+        for di in ["SQLAlchemy", "aiosqlite", "greenlet"] {
+            assert!(sqlalchemy.include_dist_info.iter().any(|x| x == di));
+        }
+
+        let pywin32 = rules.iter().find(|r| r.name == "pywin32").unwrap();
+        for t in [
+            "docker",
+            "win32api",
+            "win32file",
+            "win32pipe",
+            "win32con",
+            "win32event",
+            "win32security",
+            "win32process",
+            "pywintypes",
+            "pythoncom",
+            "win32com",
+        ] {
+            assert!(pywin32.triggers.iter().any(|x| x == t));
+        }
+        for h in [
+            "win32api",
+            "win32file",
+            "win32pipe",
+            "win32event",
+            "win32con",
+            "pywintypes",
+            "_win32sysloader",
+        ] {
+            assert!(pywin32.hidden_imports.iter().any(|x| x == h));
+        }
+        for di in ["pywin32", "docker"] {
+            assert!(pywin32.include_dist_info.iter().any(|x| x == di));
+        }
     }
 
     #[test]

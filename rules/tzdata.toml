@@ -1,0 +1,4 @@
+name = "tzdata"
+triggers = ["tzdata", "tzlocal", "apscheduler", "zoneinfo"]
+include_packages = ["tzdata"]
+include_dist_info = ["tzdata"]

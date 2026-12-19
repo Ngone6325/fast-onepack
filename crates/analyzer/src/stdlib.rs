@@ -129,6 +129,15 @@ pub fn compute_stdlib_closure(stdlib_dir: &Path, seeds: &BTreeSet<String>) -> BT
                         enqueue("_osx_support", &mut queued, &mut queue);
                     }
                 }
+                // `concurrent.futures.__init__` lazily imports `.thread` and `.process` inside
+                // PEP 562 `__getattr__`, which `strip_non_toplevel_stdlib_blocks` skips.
+                if mod_name == "concurrent.futures" {
+                    for sub in ["concurrent.futures.thread", "concurrent.futures.process"] {
+                        if index.contains_key(sub) {
+                            enqueue(sub, &mut queued, &mut queue);
+                        }
+                    }
+                }
                 batch.push((mod_name, info.path.clone(), info.is_package));
             }
         }
@@ -606,5 +615,45 @@ import after_all
         assert!(!mods.contains(&"fake_doc".to_string()), "mods={mods:?}");
         assert!(!mods.contains(&"inside_fn".to_string()), "mods={mods:?}");
         assert!(!mods.contains(&"doctest".to_string()), "mods={mods:?}");
+    }
+
+    #[test]
+    fn concurrent_futures_expands_lazy_thread_and_process_submodules() {
+        let stdlib = temp_stdlib("concurrent-futures");
+        write_py(&stdlib, "concurrent/__init__.py", "");
+        write_py(
+            &stdlib,
+            "concurrent/futures/__init__.py",
+            r#"
+def __getattr__(name):
+    if name == "ThreadPoolExecutor":
+        from .thread import ThreadPoolExecutor
+        return ThreadPoolExecutor
+    if name == "ProcessPoolExecutor":
+        from .process import ProcessPoolExecutor
+        return ProcessPoolExecutor
+    raise AttributeError(name)
+"#,
+        );
+        write_py(&stdlib, "concurrent/futures/thread.py", "import os\n");
+        write_py(&stdlib, "concurrent/futures/process.py", "import os\n");
+        write_py(&stdlib, "os.py", "");
+
+        let empty_seeds: BTreeSet<String> = BTreeSet::new();
+        let without_cf = compute_stdlib_closure(&stdlib, &empty_seeds);
+        assert!(!without_cf.contains("concurrent.futures.thread"));
+        assert!(!without_cf.contains("concurrent.futures.process"));
+
+        let cf_seeds: BTreeSet<String> = ["concurrent.futures"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let with_cf = compute_stdlib_closure(&stdlib, &cf_seeds);
+        assert!(with_cf.contains("concurrent"));
+        assert!(with_cf.contains("concurrent.futures"));
+        assert!(with_cf.contains("concurrent.futures.thread"));
+        assert!(with_cf.contains("concurrent.futures.process"));
+
+        let _ = fs::remove_dir_all(&stdlib);
     }
 }

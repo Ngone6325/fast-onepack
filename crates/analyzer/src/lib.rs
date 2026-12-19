@@ -187,7 +187,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         .into_iter()
         .map(|(p, is_user)| (normalize_path(&p), is_user))
         .collect();
-    let index = index_python_modules(&normalized_roots, &excludes, &ignore_dirs);
+    let mut index = index_python_modules(&normalized_roots, &excludes, &ignore_dirs);
     let mut modules_map: BTreeMap<String, PythonModuleFile> = BTreeMap::new();
     let mut assets_map: BTreeMap<String, SiteAssetFile> = BTreeMap::new();
     let mut dist_info_prefixes: BTreeSet<String> = BTreeSet::new();
@@ -310,8 +310,21 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                 modules_map.insert(mod_name.clone(), mf);
                 dist_info_prefixes.insert(normalize_dist_name(&top));
                 if !parsed_cache.contains_key(&info.source_path) {
-                    batch_files.push((mod_name, info.is_package, info.source_path.clone()));
+                    batch_files.push((mod_name.clone(), info.is_package, info.source_path.clone()));
                 }
+            }
+            if let Some(native) = index.native_modules.get(&mod_name)
+                && !is_excluded_asset(&native.rel_path, &excluded_asset_prefixes)
+            {
+                assets_map
+                    .entry(native.rel_path.clone())
+                    .or_insert_with(|| SiteAssetFile {
+                        source_path: native.source_path.clone(),
+                        rel_path: native.rel_path.clone(),
+                        is_native: true,
+                        executable: native.executable,
+                    });
+                dist_info_prefixes.insert(normalize_dist_name(&top));
             }
         }
 
@@ -359,6 +372,29 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                         {
                             enqueue_module(top, &mut seen_imports, &mut queue);
                         }
+                        if let Some(native) = index.native_modules.get(&target)
+                            && !is_excluded(&target, &excludes)
+                            && !is_excluded_asset(&native.rel_path, &excluded_asset_prefixes)
+                        {
+                            assets_map
+                                .entry(native.rel_path.clone())
+                                .or_insert_with(|| SiteAssetFile {
+                                    source_path: native.source_path.clone(),
+                                    rel_path: native.rel_path.clone(),
+                                    is_native: true,
+                                    executable: native.executable,
+                                });
+                            dist_info_prefixes.insert(normalize_dist_name(target_top));
+                            let parts: Vec<&str> = target.split('.').collect();
+                            for depth in 1..parts.len() {
+                                let parent = parts[..depth].join(".");
+                                if !modules_map.contains_key(&parent)
+                                    && index.modules.contains_key(&parent)
+                                {
+                                    enqueue_module(&parent, &mut seen_imports, &mut queue);
+                                }
+                            }
+                        }
                     }
                 }
                 parsed_cache.insert(path, stmts);
@@ -373,6 +409,23 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
             }
             if rule.triggers.iter().any(|t| visited_top_levels.contains(t)) {
                 triggered_rules.insert(rule.name.clone());
+                if rule.name == "pywin32" {
+                    let newly_indexed = index_pywin32_pth_dirs(&site_dirs, &excludes, &mut index);
+                    for mod_name in newly_indexed {
+                        let already_loaded = modules_map.contains_key(&mod_name)
+                            || index
+                                .native_modules
+                                .get(&mod_name)
+                                .is_some_and(|n| assets_map.contains_key(&n.rel_path));
+                        if !already_loaded && visited_top_levels.contains(&mod_name) {
+                            seen_imports.remove(&mod_name);
+                            if enqueue_module(&mod_name, &mut seen_imports, &mut queue) {
+                                added_new = true;
+                            }
+                        }
+                    }
+                    collect_pywin32_system_dlls(&site_dirs, &mut assets_map);
+                }
                 for pkg in &rule.include_packages {
                     if forced_packages.insert(pkg.clone()) {
                         added_new = true;
@@ -418,9 +471,10 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
     // Ensure rule-driven exclusions also apply when a package was collected before its rule fired
     // (e.g. via explicit `--include-package`).
     modules_map.retain(|m, _| m == &req.entry_module || !is_excluded(m, &excludes));
-    if !excluded_asset_prefixes.is_empty() {
-        assets_map.retain(|rel, _| !is_excluded_asset(rel, &excluded_asset_prefixes));
-    }
+    assets_map.retain(|rel, _| {
+        !is_excluded_asset(rel, &excluded_asset_prefixes)
+            && !native_ext_module_name(rel).is_some_and(|m| is_excluded(&m, &excludes))
+    });
 
     // 4. Also grab any native extensions directly at top-level of site-packages whose module name was imported.
     for sp in &site_dirs {
@@ -525,8 +579,15 @@ struct IndexedModule {
     is_user_code: bool,
 }
 
+struct IndexedNativeModule {
+    source_path: PathBuf,
+    rel_path: String,
+    executable: bool,
+}
+
 struct ModuleIndex {
     modules: HashMap<String, IndexedModule>,
+    native_modules: HashMap<String, IndexedNativeModule>,
 }
 
 fn should_skip_user_dir(name: &str) -> bool {
@@ -559,6 +620,7 @@ fn index_python_modules(
     ignore_dirs: &[PathBuf],
 ) -> ModuleIndex {
     let mut modules = HashMap::new();
+    let mut native_modules = HashMap::new();
     for (root, is_user) in roots {
         if !root.is_dir() {
             continue;
@@ -599,26 +661,131 @@ fn index_python_modules(
                 continue;
             }
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("py") {
-                continue;
-            }
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
             let rel_slash = rel.to_string_lossy().replace('\\', "/");
-            let (mod_name, is_pkg) = path_to_module_name(&rel_slash);
-            if mod_name.is_empty() || is_excluded(&mod_name, excludes) {
-                continue;
+            if path.extension().and_then(|s| s.to_str()) == Some("py") {
+                let (mod_name, is_pkg) = path_to_module_name(&rel_slash);
+                if mod_name.is_empty() || is_excluded(&mod_name, excludes) {
+                    continue;
+                }
+                modules.entry(mod_name).or_insert(IndexedModule {
+                    source_path: path.to_path_buf(),
+                    is_package: is_pkg,
+                    rel_py_path: rel_slash,
+                    is_user_code: *is_user,
+                });
+            } else if !*is_user
+                && let Some(mod_name) = native_ext_module_name(&rel_slash)
+                && !is_excluded(&mod_name, excludes)
+            {
+                let executable = is_exec_asset(&rel_slash);
+                native_modules
+                    .entry(mod_name)
+                    .or_insert(IndexedNativeModule {
+                        source_path: path.to_path_buf(),
+                        rel_path: rel_slash,
+                        executable,
+                    });
             }
-            modules.entry(mod_name).or_insert(IndexedModule {
-                source_path: path.to_path_buf(),
-                is_package: is_pkg,
-                rel_py_path: rel_slash,
-                is_user_code: *is_user,
-            });
         }
     }
-    ModuleIndex { modules }
+    ModuleIndex {
+        modules,
+        native_modules,
+    }
+}
+
+/// Index direct `.py` and native extension modules inside `pywin32`'s `.pth` directories
+/// (`<sp>/win32` and `<sp>/win32/lib`), flattening their relative paths to `site/` root so
+/// `import win32file` and `import pywintypes` work directly with `embed_boot.py`.
+fn index_pywin32_pth_dirs(
+    site_dirs: &[PathBuf],
+    excludes: &BTreeSet<String>,
+    index: &mut ModuleIndex,
+) -> Vec<String> {
+    let mut newly_indexed = Vec::new();
+    for sp in site_dirs {
+        for sub in ["win32", "win32/lib"] {
+            let dir = sp.join(sub);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if fname.ends_with(".py") {
+                    let (mod_name, is_pkg) = path_to_module_name(&fname);
+                    if mod_name.is_empty()
+                        || !is_py_identifier(&mod_name)
+                        || is_excluded(&mod_name, excludes)
+                    {
+                        continue;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        index.modules.entry(mod_name.clone())
+                    {
+                        slot.insert(IndexedModule {
+                            source_path: path,
+                            is_package: is_pkg,
+                            rel_py_path: fname,
+                            is_user_code: false,
+                        });
+                        newly_indexed.push(mod_name);
+                    }
+                } else if let Some(mod_name) = native_ext_module_name(&fname)
+                    && !is_excluded(&mod_name, excludes)
+                    && let std::collections::hash_map::Entry::Vacant(slot) =
+                        index.native_modules.entry(mod_name.clone())
+                {
+                    let executable = is_exec_asset(&fname);
+                    slot.insert(IndexedNativeModule {
+                        source_path: path,
+                        rel_path: fname,
+                        executable,
+                    });
+                    newly_indexed.push(mod_name);
+                }
+            }
+        }
+    }
+    newly_indexed
+}
+
+/// Place `pywin32_system32/*.dll` (`pywintypes3XX.dll`, `pythoncom3XX.dll`) directly at `site/`
+/// root so frozen `pywintypes.py` finds them on `sys.path` and `os.add_dll_directory` covers them.
+fn collect_pywin32_system_dlls(
+    site_dirs: &[PathBuf],
+    assets_map: &mut BTreeMap<String, SiteAssetFile>,
+) {
+    for sp in site_dirs {
+        let sys32 = sp.join("pywin32_system32");
+        let Ok(entries) = fs::read_dir(&sys32) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.to_ascii_lowercase().ends_with(".dll") {
+                continue;
+            }
+            assets_map
+                .entry(fname.clone())
+                .or_insert_with(|| SiteAssetFile {
+                    source_path: path,
+                    rel_path: fname,
+                    is_native: true,
+                    executable: true,
+                });
+        }
+    }
 }
 
 fn path_to_module_name(rel_slash: &str) -> (String, bool) {
@@ -904,6 +1071,50 @@ fn is_excluded(mod_name: &str, excludes: &BTreeSet<String>) -> bool {
 
 fn normalize_dist_name(name: &str) -> String {
     name.to_ascii_lowercase().replace(['-', '.'], "_")
+}
+
+fn is_py_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_python_ext_module_file(fname: &str) -> bool {
+    let lower = fname.to_ascii_lowercase();
+    lower.ends_with(".pyd") || lower.ends_with(".so") || lower.ends_with(".dylib")
+}
+
+/// Map a slash-normalized relative path inside `site-packages` to its dotted Python module name
+/// when it represents a native extension module (`.pyd`, `.so`, `.dylib`), stripping ABI suffixes
+/// like `.cp312-win_amd64.pyd`, `.cpython-312-x86_64-linux-gnu.so`, or `.abi3.so`.
+fn native_ext_module_name(rel_slash: &str) -> Option<String> {
+    let (dir, fname) = match rel_slash.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, rel_slash),
+    };
+    if !is_python_ext_module_file(fname) {
+        return None;
+    }
+    let stem = fname.split('.').next()?;
+    if !is_py_identifier(stem) {
+        return None;
+    }
+    if let Some(dir) = dir {
+        let mut parts = Vec::new();
+        for seg in dir.split('/') {
+            if !is_py_identifier(seg) {
+                return None;
+            }
+            parts.push(seg);
+        }
+        parts.push(stem);
+        Some(parts.join("."))
+    } else {
+        Some(stem.to_string())
+    }
 }
 
 fn is_native_ext(rel_or_name: &str) -> bool {
@@ -1443,6 +1654,532 @@ mod tests {
         assert!(!tops.contains("PySide6"));
         assert!(!tops.contains("PyQt6"));
         assert!(!tops.contains("uvicorn"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_ext_module_name_strips_abi_suffixes_and_skips_non_modules() {
+        assert_eq!(
+            native_ext_module_name("greenlet/_greenlet.cp312-win_amd64.pyd").as_deref(),
+            Some("greenlet._greenlet")
+        );
+        assert_eq!(
+            native_ext_module_name("orjson/orjson.cp312-win_amd64.pyd").as_deref(),
+            Some("orjson.orjson")
+        );
+        assert_eq!(
+            native_ext_module_name("greenlet/_greenlet.cpython-312-x86_64-linux-gnu.so").as_deref(),
+            Some("greenlet._greenlet")
+        );
+        assert_eq!(
+            native_ext_module_name("cryptography/hazmat/bindings/_rust.abi3.so").as_deref(),
+            Some("cryptography.hazmat.bindings._rust")
+        );
+        assert_eq!(
+            native_ext_module_name("_cffi_backend.cp312-win_amd64.pyd").as_deref(),
+            Some("_cffi_backend")
+        );
+        assert_eq!(
+            native_ext_module_name("pkg/sub/ext.dylib").as_deref(),
+            Some("pkg.sub.ext")
+        );
+        assert_eq!(native_ext_module_name("numpy.libs/libopenblas.dll"), None);
+        assert_eq!(native_ext_module_name("numpy.libs/libopenblas.so"), None);
+        assert_eq!(native_ext_module_name("pkg/libfoo.so.1"), None);
+        assert_eq!(native_ext_module_name("pkg/bad-name.pyd"), None);
+    }
+
+    #[test]
+    fn relative_native_ext_imports_bundle_extensions_and_exclude_greenlet_tests() {
+        let tmp = temp_dir("native-ext-imports");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        for dir in ["greenlet/tests", "orjson", "pkg/sub"] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("app.py");
+        fs::write(&entry, "import greenlet\nimport orjson\nimport pkg.sub\n").unwrap();
+        fs::write(
+            sp_dir.join("greenlet/__init__.py"),
+            "from ._greenlet import _C_API\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("greenlet/_greenlet.cp312-win_amd64.pyd"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("greenlet/tests/__init__.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("greenlet/tests/_test_extension.cp312-win_amd64.pyd"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("orjson/__init__.py"), "from .orjson import *\n").unwrap();
+        fs::write(
+            sp_dir.join("orjson/orjson.cpython-312-x86_64-linux-gnu.so"),
+            b"not-an-elf",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("pkg/__init__.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("pkg/sub/__init__.py"),
+            "from ._ext import run\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("pkg/sub/_ext.abi3.so"), b"not-an-elf").unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry.clone(),
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir.clone()],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        let mods: BTreeSet<&str> = res.modules.iter().map(|m| m.module_name.as_str()).collect();
+        let asset_paths: Vec<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        let assets: BTreeSet<&str> = asset_paths.iter().copied().collect();
+        assert_eq!(asset_paths.len(), assets.len(), "duplicate asset entries");
+        assert!(res.triggered_rules.iter().any(|r| r == "greenlet"));
+        assert!(mods.contains("greenlet"));
+        assert!(mods.contains("orjson"));
+        assert!(mods.contains("pkg"));
+        assert!(mods.contains("pkg.sub"));
+        assert!(assets.contains("greenlet/_greenlet.cp312-win_amd64.pyd"));
+        assert!(assets.contains("orjson/orjson.cpython-312-x86_64-linux-gnu.so"));
+        assert!(assets.contains("pkg/sub/_ext.abi3.so"));
+        assert!(!mods.contains("greenlet.tests"));
+        assert!(!assets.contains("greenlet/tests/_test_extension.cp312-win_amd64.pyd"));
+
+        // Even when whole `greenlet` is explicitly requested, test extensions stay excluded.
+        let whole_res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec!["greenlet".into()],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+        let whole_assets: BTreeSet<&str> = whole_res
+            .assets
+            .iter()
+            .map(|a| a.rel_path.as_str())
+            .collect();
+        assert!(whole_assets.contains("greenlet/_greenlet.cp312-win_amd64.pyd"));
+        assert!(!whole_assets.contains("greenlet/tests/_test_extension.cp312-win_amd64.pyd"));
+        assert!(
+            !whole_res
+                .modules
+                .iter()
+                .any(|m| m.module_name.starts_with("greenlet.tests"))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tzdata_and_sqlalchemy_rules_collect_zoneinfo_and_sqlite_deps() {
+        let tmp = temp_dir("tzdata-sqlalchemy");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        let sp_empty = tmp.join("site-packages-no-tz");
+        for dir in [
+            "tzdata/zoneinfo/America",
+            "tzdata-2025.1.dist-info",
+            "sqlalchemy/dialects/sqlite",
+            "aiosqlite",
+            "greenlet",
+            "SQLAlchemy-2.0.38.dist-info",
+            "aiosqlite-0.21.0.dist-info",
+            "greenlet-3.1.1.dist-info",
+        ] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&sp_empty).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("db.py");
+        fs::write(&entry, "import zoneinfo\nimport sqlalchemy\n").unwrap();
+        fs::write(sp_dir.join("tzdata/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("tzdata/zoneinfo/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("tzdata/zoneinfo/America/__init__.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("tzdata/zoneinfo/America/New_York"),
+            b"TZif2data",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("tzdata/zones"), b"America/New_York\n").unwrap();
+        fs::write(
+            sp_dir.join("tzdata-2025.1.dist-info/METADATA"),
+            "Name: tzdata\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("sqlalchemy/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("sqlalchemy/dialects/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("sqlalchemy/dialects/sqlite/__init__.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("sqlalchemy/dialects/sqlite/pysqlite.py"),
+            "import sqlite3\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("sqlalchemy/dialects/sqlite/aiosqlite.py"),
+            "import aiosqlite\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("aiosqlite/__init__.py"), "import sqlite3\n").unwrap();
+        fs::write(
+            sp_dir.join("greenlet/__init__.py"),
+            "from ._greenlet import _C_API\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("greenlet/_greenlet.cp312-win_amd64.pyd"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        for di in [
+            "SQLAlchemy-2.0.38.dist-info/METADATA",
+            "aiosqlite-0.21.0.dist-info/METADATA",
+            "greenlet-3.1.1.dist-info/METADATA",
+        ] {
+            fs::write(sp_dir.join(di), "Name: pkg\n").unwrap();
+        }
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry.clone(),
+            entry_module: "db".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        let rules: BTreeSet<&str> = res.triggered_rules.iter().map(String::as_str).collect();
+        let mods: BTreeSet<&str> = res.modules.iter().map(|m| m.module_name.as_str()).collect();
+        let assets: BTreeSet<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        assert!(rules.contains("tzdata"));
+        assert!(rules.contains("sqlalchemy"));
+        assert!(rules.contains("greenlet"));
+        assert!(mods.contains("tzdata.zoneinfo.America"));
+        assert!(assets.contains("tzdata/zoneinfo/America/New_York"));
+        assert!(assets.contains("tzdata/zones"));
+        assert!(assets.contains("tzdata-2025.1.dist-info/METADATA"));
+        assert!(mods.contains("sqlalchemy.dialects.sqlite.pysqlite"));
+        assert!(mods.contains("sqlalchemy.dialects.sqlite.aiosqlite"));
+        assert!(mods.contains("aiosqlite"));
+        assert!(mods.contains("greenlet"));
+        assert!(assets.contains("greenlet/_greenlet.cp312-win_amd64.pyd"));
+        assert!(assets.contains("SQLAlchemy-2.0.38.dist-info/METADATA"));
+        assert!(assets.contains("aiosqlite-0.21.0.dist-info/METADATA"));
+        assert!(assets.contains("greenlet-3.1.1.dist-info/METADATA"));
+        assert!(res.visited_modules.iter().any(|m| m == "sqlite3"));
+
+        // Safe no-op when `tzdata` is not installed.
+        let tz_only_dir = tmp.join("app_tz_only");
+        fs::create_dir_all(&tz_only_dir).unwrap();
+        let tz_only = tz_only_dir.join("tz_only.py");
+        fs::write(&tz_only, "import zoneinfo\n").unwrap();
+        let no_tz = analyze_project(&AnalyzeRequest {
+            entry_file: tz_only,
+            entry_module: "tz_only".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_empty],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+        assert!(no_tz.triggered_rules.iter().any(|r| r == "tzdata"));
+        assert!(no_tz.assets.is_empty());
+        assert_eq!(no_tz.modules.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pywin32_rule_flattens_pth_subdirs_and_collects_system32_dlls() {
+        let tmp = temp_dir("pywin32");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        for dir in [
+            "docker/transport",
+            "win32/lib",
+            "win32/test",
+            "pywin32_system32",
+            "pywin32-308.dist-info",
+            "docker-7.1.0.dist-info",
+        ] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("ctl.py");
+        fs::write(&entry, "import docker\n").unwrap();
+        fs::write(
+            sp_dir.join("docker/__init__.py"),
+            "from . import transport\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("docker/transport/__init__.py"),
+            "from . import npipesocket\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("docker/transport/npipesocket.py"),
+            "import pywintypes\nimport win32api\nimport win32event\nimport win32file\nimport win32pipe\n",
+        )
+        .unwrap();
+        for pyd in [
+            "win32api.pyd",
+            "win32file.pyd",
+            "win32pipe.pyd",
+            "win32event.pyd",
+            "_win32sysloader.pyd",
+            "win32security.pyd",
+        ] {
+            fs::write(sp_dir.join("win32").join(pyd), b"not-a-pe").unwrap();
+        }
+        fs::write(
+            sp_dir.join("win32/lib/pywintypes.py"),
+            "import _win32sysloader\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("win32/lib/win32con.py"), "X = 1\n").unwrap();
+        fs::write(sp_dir.join("win32/test/test_win32.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("pywin32_system32/pywintypes312.dll"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("pywin32_system32/pythoncom312.dll"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("pywin32-308.dist-info/METADATA"),
+            "Name: pywin32\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("docker-7.1.0.dist-info/METADATA"),
+            "Name: docker\n",
+        )
+        .unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "ctl".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir.clone()],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        assert!(res.triggered_rules.iter().any(|r| r == "pywin32"));
+        let py_mod = res
+            .modules
+            .iter()
+            .find(|m| m.module_name == "pywintypes")
+            .unwrap();
+        assert_eq!(py_mod.rel_py_path, "pywintypes.py");
+        let con_mod = res
+            .modules
+            .iter()
+            .find(|m| m.module_name == "win32con")
+            .unwrap();
+        assert_eq!(con_mod.rel_py_path, "win32con.py");
+        assert!(
+            !res.modules
+                .iter()
+                .any(|m| m.module_name.contains("test_win32"))
+        );
+
+        let assets: BTreeSet<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        for expected in [
+            "win32api.pyd",
+            "win32file.pyd",
+            "win32pipe.pyd",
+            "win32event.pyd",
+            "_win32sysloader.pyd",
+            "pywintypes312.dll",
+            "pythoncom312.dll",
+            "pywin32-308.dist-info/METADATA",
+            "docker-7.1.0.dist-info/METADATA",
+        ] {
+            assert!(
+                assets.contains(expected),
+                "missing {expected} in {assets:?}"
+            );
+        }
+        assert!(!assets.contains("win32security.pyd"));
+
+        // Non-pywin32 app must not trigger pywin32 or pull any DLLs.
+        let plain_dir = tmp.join("app_plain");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let plain = plain_dir.join("plain.py");
+        fs::write(&plain, "X = 42\n").unwrap();
+        let plain_res = analyze_project(&AnalyzeRequest {
+            entry_file: plain,
+            entry_module: "plain".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir.clone()],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+        assert!(!plain_res.triggered_rules.iter().any(|r| r == "pywin32"));
+        assert!(plain_res.assets.is_empty());
+
+        // Direct import of a pywin32 extension outside hidden_imports (win32security) also works.
+        let sec_dir = tmp.join("app_sec");
+        fs::create_dir_all(&sec_dir).unwrap();
+        let sec = sec_dir.join("sec.py");
+        fs::write(&sec, "import win32security\n").unwrap();
+        let sec_res = analyze_project(&AnalyzeRequest {
+            entry_file: sec,
+            entry_module: "sec".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+        assert!(sec_res.triggered_rules.iter().any(|r| r == "pywin32"));
+        assert!(
+            sec_res
+                .assets
+                .iter()
+                .any(|a| a.rel_path == "win32security.pyd")
+        );
+        assert!(
+            sec_res
+                .assets
+                .iter()
+                .any(|a| a.rel_path == "pywintypes312.dll")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pillow_numpy_cryptography_have_zero_duplicate_entries() {
+        let tmp = temp_dir("no-dupes");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        for dir in [
+            "PIL",
+            "Pillow.libs",
+            "numpy/_core",
+            "numpy.libs",
+            "cryptography/hazmat/bindings",
+            "cryptography.libs",
+        ] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("combo.py");
+        fs::write(
+            &entry,
+            "from PIL import Image\nimport numpy\nfrom cryptography.hazmat.bindings import _rust\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("PIL/__init__.py"), "from . import _imaging\n").unwrap();
+        fs::write(sp_dir.join("PIL/Image.py"), "").unwrap();
+        fs::write(sp_dir.join("PIL/_imaging.cp312-win_amd64.pyd"), b"x").unwrap();
+        fs::write(sp_dir.join("Pillow.libs/libjpeg.dll"), b"x").unwrap();
+        fs::write(sp_dir.join("numpy/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("numpy/_core/__init__.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("numpy/_core/_multiarray_umath.cp312-win_amd64.pyd"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("numpy.libs/libopenblas.dll"), b"x").unwrap();
+        fs::write(sp_dir.join("cryptography/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("cryptography/hazmat/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("cryptography/hazmat/bindings/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("cryptography/hazmat/bindings/_rust.pyd"), b"x").unwrap();
+        fs::write(sp_dir.join("cryptography.libs/libssl.dll"), b"x").unwrap();
+        fs::write(sp_dir.join("_cffi_backend.cp312-win_amd64.pyd"), b"x").unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "combo".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        let mod_names: Vec<&str> = res.modules.iter().map(|m| m.module_name.as_str()).collect();
+        let mod_set: BTreeSet<&str> = mod_names.iter().copied().collect();
+        assert_eq!(mod_names.len(), mod_set.len(), "duplicate module entries");
+
+        let asset_names: Vec<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        let asset_set: BTreeSet<&str> = asset_names.iter().copied().collect();
+        assert_eq!(
+            asset_names.len(),
+            asset_set.len(),
+            "duplicate asset entries"
+        );
+
+        assert!(asset_set.contains("PIL/_imaging.cp312-win_amd64.pyd"));
+        assert!(asset_set.contains("numpy/_core/_multiarray_umath.cp312-win_amd64.pyd"));
+        assert!(asset_set.contains("cryptography/hazmat/bindings/_rust.pyd"));
+        assert!(asset_set.contains("_cffi_backend.cp312-win_amd64.pyd"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

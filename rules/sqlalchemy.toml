@@ -1,0 +1,10 @@
+name = "sqlalchemy"
+triggers = ["sqlalchemy"]
+hidden_imports = [
+    "sqlalchemy.dialects.sqlite",
+    "sqlalchemy.dialects.sqlite.pysqlite",
+    "sqlalchemy.dialects.sqlite.aiosqlite",
+    "aiosqlite",
+    "greenlet",
+]
+include_dist_info = ["SQLAlchemy", "aiosqlite", "greenlet"]

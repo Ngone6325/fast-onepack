@@ -1,0 +1,24 @@
+name = "pywin32"
+triggers = [
+    "docker",
+    "win32api",
+    "win32file",
+    "win32pipe",
+    "win32con",
+    "win32event",
+    "win32security",
+    "win32process",
+    "pywintypes",
+    "pythoncom",
+    "win32com",
+]
+hidden_imports = [
+    "win32api",
+    "win32file",
+    "win32pipe",
+    "win32event",
+    "win32con",
+    "pywintypes",
+    "_win32sysloader",
+]
+include_dist_info = ["pywin32", "docker"]

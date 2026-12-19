@@ -1,0 +1,4 @@
+name = "greenlet"
+triggers = ["greenlet"]
+exclude_modules = ["greenlet.tests"]
+exclude_asset_prefixes = ["greenlet/tests/"]
