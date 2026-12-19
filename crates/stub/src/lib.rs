@@ -11,6 +11,8 @@ use std::sync::{Mutex, OnceLock};
 use fast_onepack_archive::{ArchiveEntry, ArchiveReader, EntryKind};
 use libloading::Library;
 
+mod splash;
+
 const EMBED_BOOT_PY: &str = include_str!("embed_boot.py");
 const PYTHON_API_VERSION: c_int = 1013;
 const METH_O: c_int = 0x0008;
@@ -81,7 +83,7 @@ struct Frozen313 {
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
-static MODULE_METHODS: SyncCell<[PyMethodDef; 8]> = SyncCell(UnsafeCell::new([
+static MODULE_METHODS: SyncCell<[PyMethodDef; 9]> = SyncCell(UnsafeCell::new([
     PyMethodDef {
         ml_name: c"load_pyc".as_ptr(),
         ml_meth: Some(py_load_pyc),
@@ -122,6 +124,12 @@ static MODULE_METHODS: SyncCell<[PyMethodDef; 8]> = SyncCell(UnsafeCell::new([
         ml_name: c"set_exit_code".as_ptr(),
         ml_meth: Some(py_set_exit_code),
         ml_flags: METH_O,
+        ml_doc: ptr::null(),
+    },
+    PyMethodDef {
+        ml_name: c"close_splash".as_ptr(),
+        ml_meth: Some(py_close_splash),
+        ml_flags: METH_NOARGS,
         ml_doc: ptr::null(),
     },
     PyMethodDef {
@@ -354,6 +362,14 @@ unsafe extern "C" fn py_set_exit_code(_self: *mut c_void, arg: *mut c_void) -> *
         }
         py_return_none(&state.api)
     }
+}
+
+unsafe extern "C" fn py_close_splash(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
+    let Some(state) = STATE.get() else {
+        return ptr::null_mut();
+    };
+    splash::close_splash();
+    unsafe { py_return_none(&state.api) }
 }
 
 fn find_libpython_path(runtime_dir: &Path, python_version: &str) -> Result<PathBuf, String> {
@@ -690,6 +706,14 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         std::env::set_var("PYTHONSAFEPATH", "1");
     }
 
+    let is_mp_internal = std::env::args_os().any(|a| {
+        a == "--multiprocessing-fork" || a.to_string_lossy().starts_with("from multiprocessing.")
+    });
+    if !is_mp_internal && let Some(splash_rel) = reader.manifest.splash_image.as_deref() {
+        let splash_path = site_dir.join(splash_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        splash::show_splash(&splash_path);
+    }
+
     let lib_path = find_libpython_path(&runtime_dir, &reader.manifest.python_version)?;
     let lib = load_libpython(&runtime_dir, &lib_path)?;
     let api = unsafe { load_api(&lib)? };
@@ -765,6 +789,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         let _ = (state.api.py_finalize_ex)();
         r
     };
+
+    // Ensure any active splash screen closes cleanly before exiting.
+    splash::close_splash();
 
     // Keep libpython loaded cleanly until process exit so destructors never unmap active DLLs.
     std::mem::forget(lib);

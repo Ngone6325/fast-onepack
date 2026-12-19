@@ -149,6 +149,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
     for ex in &req.exclude_modules {
         excludes.insert(ex.clone());
     }
+    let mut excluded_asset_prefixes: Vec<String> = Vec::new();
 
     // Index search roots: entry dir + extra_src_dirs first (user code wins), then site_dirs.
     let mut search_roots = Vec::new();
@@ -244,6 +245,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                 &pkg,
                 &site_dirs,
                 &index,
+                &excluded_asset_prefixes,
                 &mut modules_map,
                 &mut assets_map,
                 &mut seen_imports,
@@ -349,6 +351,12 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                 }
                 for ex in &rule.exclude_modules {
                     excludes.insert(ex.clone());
+                }
+                for prefix in &rule.exclude_asset_prefixes {
+                    let norm = normalize_asset_prefix(prefix);
+                    if !norm.is_empty() && !excluded_asset_prefixes.contains(&norm) {
+                        excluded_asset_prefixes.push(norm);
+                    }
                 }
             }
         }
@@ -548,10 +556,12 @@ fn path_to_module_name(rel_slash: &str) -> (String, bool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_whole_package(
     pkg: &str,
     site_dirs: &[PathBuf],
     index: &ModuleIndex,
+    excluded_asset_prefixes: &[String],
     modules_map: &mut BTreeMap<String, PythonModuleFile>,
     assets_map: &mut BTreeMap<String, SiteAssetFile>,
     seen_imports: &mut BTreeSet<String>,
@@ -593,6 +603,7 @@ fn collect_whole_package(
                     || rel_slash.ends_with(".pyc")
                     || rel_slash.ends_with(".pyo")
                     || rel_slash.ends_with(".pyi")
+                    || is_excluded_asset(&rel_slash, excluded_asset_prefixes)
                 {
                     continue;
                 }
@@ -699,6 +710,25 @@ fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     resolved
+}
+
+fn normalize_asset_prefix(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    while s.starts_with('/') {
+        s.remove(0);
+    }
+    if !s.is_empty() && !s.ends_with('/') {
+        s.push('/');
+    }
+    s
+}
+
+fn is_excluded_asset(rel_slash: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let lower = rel_slash.to_ascii_lowercase();
+    prefixes.iter().any(|p| lower.starts_with(p))
 }
 
 fn is_excluded(mod_name: &str, excludes: &BTreeSet<String>) -> bool {
@@ -881,5 +911,23 @@ mod tests {
         assert!(mods.contains("sibling"));
         assert_eq!(mods.len(), 2, "unexpected modules indexed: {mods:?}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exclude_asset_prefixes_normalizes_and_matches_case_insensitively() {
+        let prefixes = vec![normalize_asset_prefix(r"\PySide6\metatypes")];
+        assert_eq!(prefixes, vec!["pyside6/metatypes/"]);
+        assert!(is_excluded_asset(
+            "PySide6/metatypes/qt6core.json",
+            &prefixes
+        ));
+        assert!(!is_excluded_asset(
+            "PySide6/plugins/platforms/qwindows.dll",
+            &prefixes
+        ));
+        assert!(!is_excluded_asset(
+            "PySide6/metatypes_extra/a.bin",
+            &prefixes
+        ));
     }
 }

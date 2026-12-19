@@ -19,6 +19,14 @@
   - 检测到 `PySide6` / `PyQt6` 时自动收集完整包与插件，并在启动时自动配置 `QT_PLUGIN_PATH`、`QML2_IMPORT_PATH` 与 Windows DLL 搜索路径。
 - **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；内置 `tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld` TOML 规则。
 
+- **常用新增参数**：
+  - `--windowed`（别名 `--noconsole`、`--gui`）/ `--console`：互斥切换无黑窗 GUI 与控制台子系统；
+  - `--icon <PATH>`：Windows 写入 PE `.ico` 资源（`RT_ICON` / `RT_GROUP_ICON`），macOS `.app` 拷入 `.icns`；
+  - `--splash <PATH>`：Windows 原生启动闪屏（`.bmp`/`.png`/`.jpg`，内置 Win32 + GDI+ 零额外依赖；业务就绪后可调用 `_fast_onepack.close_splash()` 关闭，退出自动关闭，自动跳过 `--multiprocessing-fork` 子进程）；
+  - `--file-version` / `--product-version` / `--file-description` / `--company-name` / `--product-name` / `--copyright`：写入 Windows `VS_VERSIONINFO` 文件属性详细信息；
+  - `--macos-bundle` / `--bundle-id`：生成 macOS `.app` bundle（macOS 目标配合 `--windowed` 时自动启用）；
+  - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 自动通过 `exclude_asset_prefixes` 裁剪开发/文档目录（`metatypes/`、`typesystems/`、`include/`、`glue/`、`doc/`、`bindings/`）。
+
 ## 常用命令
 
 ```powershell

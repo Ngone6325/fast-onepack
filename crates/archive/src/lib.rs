@@ -133,6 +133,9 @@ pub struct Manifest {
     pub default_port: u16,
     #[serde(default)]
     pub uvicorn_options: Vec<String>,
+    /// Optional relative path inside `site/` for a startup splash image (PNG/BMP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splash_image: Option<String>,
     pub entries: Vec<ArchiveEntry>,
 }
 
@@ -671,6 +674,7 @@ mod tests {
             default_host: "127.0.0.1".into(),
             default_port: 8000,
             uvicorn_options: vec![],
+            splash_image: None,
             entries: vec![],
         };
 
@@ -768,6 +772,7 @@ mod tests {
             default_host: "127.0.0.1".into(),
             default_port: 8000,
             uvicorn_options: vec![],
+            splash_image: None,
             entries: vec![],
         }
     }

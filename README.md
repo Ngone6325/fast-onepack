@@ -45,6 +45,11 @@ fast-onepack inspect dist/demo-api.exe
 ## Key Flags
 
 - `--windowed` (aliases `--noconsole`, `--gui`): Uses `fast-onepack-stubw.exe` (PE GUI subsystem, no console window) on Windows and installs safe no-op `stdout`/`stderr` writers when streams are detached.
+- `--console`: Explicitly force console subsystem (mutually exclusive with `--windowed`).
+- `--icon PATH`: Embed `.ico` into Windows PE resources (`RT_ICON` / `RT_GROUP_ICON`) or copy `.icns` into macOS `.app/Contents/Resources/`.
+- `--splash PATH`: Show a centered borderless Windows startup splash image (`.bmp`/`.png`/`.jpg` via built-in Win32 + GDI+) while Python initializes; call `_fast_onepack.close_splash()` when ready (auto-closes on exit, skipped in `--multiprocessing-fork` workers).
+- `--file-version`, `--product-version`, `--file-description`, `--company-name`, `--product-name`, `--copyright`: Embed Windows `VS_VERSIONINFO` metadata and populate macOS `Info.plist` version strings.
+- `--macos-bundle` / `--bundle-id`: Generate a macOS `.app` bundle (auto-enabled on macOS targets with `--windowed`).
 - `--add-data SRC=DEST`: Repeatable flag to bundle extra data files or directories into `site/` (accessible via `Path(__file__).resolve().parent / "DEST"`).
 - `--entry-kind`: Auto-detected (`asgi` if `--entry` contains `:`, otherwise `script`). Can still be forced to `asgi`, `script`, or `module`.
 - `--keep-all-stdlib`: Disable import-aware pruning of `sqlite3`, `xml`/`pyexpat`, and `tkinter`/Tcl/Tk.

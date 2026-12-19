@@ -356,6 +356,24 @@ def _run_multiprocessing_fork(args: list[str]) -> None:
     spawn_main(**kwargs)
 
 
+def _maybe_run_internal_multiprocessing(argv: list[str]) -> bool:
+    if "--multiprocessing-fork" in argv:
+        idx = argv.index("--multiprocessing-fork")
+        _run_multiprocessing_fork(argv[idx + 1 :])
+        return True
+    # On POSIX, `multiprocessing.spawn` also launches `resource_tracker` via
+    # `[sys.executable, "-c", "from multiprocessing.resource_tracker import main;main(fd)"]`.
+    for i, arg in enumerate(argv):
+        if arg == "-c" and i + 1 < len(argv):
+            code = argv[i + 1]
+            if code.startswith("from multiprocessing."):
+                sys.argv = ["-c", *argv[i + 2 :]]
+                exec(code, {"__name__": "__main__"})
+                return True
+            break
+    return False
+
+
 def _main() -> None:
     _ensure_std_streams()
     os.makedirs(_SITE_DIR, exist_ok=True)
@@ -370,9 +388,7 @@ def _main() -> None:
     sys._fast_onepack_site = _SITE_DIR  # type: ignore[attr-defined]
     multiprocessing.set_executable(_EXE_PATH)
 
-    if "--multiprocessing-fork" in sys.argv[1:]:
-        idx = sys.argv.index("--multiprocessing-fork")
-        _run_multiprocessing_fork(sys.argv[idx + 1 :])
+    if _maybe_run_internal_multiprocessing(sys.argv[1:]):
         return
 
     manifest = json.loads(_fast_onepack.manifest_json())

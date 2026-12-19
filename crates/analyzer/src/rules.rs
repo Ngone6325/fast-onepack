@@ -37,6 +37,9 @@ pub struct PackageRule {
     /// Modules/prefixes to prune unless explicitly requested.
     #[serde(default)]
     pub exclude_modules: Vec<String>,
+    /// Slash-normalized package asset path prefixes to omit (e.g. dev headers/metatypes).
+    #[serde(default)]
+    pub exclude_asset_prefixes: Vec<String>,
 }
 
 const BUILTIN_RULES: &[(&str, &str)] = &[

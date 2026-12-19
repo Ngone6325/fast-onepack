@@ -67,6 +67,12 @@ def main(argv: list[str]) -> int:
         root.destroy()
         return 0 if payload["ok"] and payload["counter_text"] == "Clicks: 1" else 1
 
+    try:
+        import _fast_onepack
+
+        _fast_onepack.close_splash()
+    except ImportError:
+        pass
     root.mainloop()
     return 0
 

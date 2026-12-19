@@ -2,3 +2,13 @@ name = "pyside6"
 triggers = ["PySide6", "shiboken6"]
 include_packages = ["PySide6", "shiboken6"]
 include_dist_info = ["PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6"]
+exclude_asset_prefixes = [
+    "PySide6/metatypes/",
+    "PySide6/typesystems/",
+    "PySide6/include/",
+    "PySide6/glue/",
+    "PySide6/doc/",
+    "PySide6/Qt/metatypes/",
+    "PySide6/Qt/include/",
+    "PySide6/Qt/doc/",
+]

@@ -17,6 +17,9 @@ use fast_onepack_runtime::{
     host_target, list_cached_runtimes,
 };
 
+mod macos_bundle;
+mod win_res;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "fast-onepack",
@@ -165,8 +168,41 @@ struct BuildArgs {
     #[arg(long)]
     keep_all_stdlib: bool,
     /// Hide console window on Windows (uses `fast-onepack-stubw.exe` GUI subsystem launcher).
-    #[arg(long, visible_aliases = ["noconsole", "gui"])]
+    #[arg(long, visible_aliases = ["noconsole", "gui"], conflicts_with = "console")]
     windowed: bool,
+    /// Explicitly use console subsystem launcher (default; mutually exclusive with `--windowed`).
+    #[arg(long, conflicts_with = "windowed")]
+    console: bool,
+    /// Application icon file (`.ico` on Windows PE resources; `.icns` for macOS `.app` bundle).
+    #[arg(long)]
+    icon: Option<PathBuf>,
+    /// Optional startup splash image (`.bmp` or `.png`, displayed on Windows before Python finishes loading).
+    #[arg(long)]
+    splash: Option<PathBuf>,
+    /// Windows PE `FileVersion` / macOS `CFBundleVersion` (e.g. `1.0.0.0`).
+    #[arg(long)]
+    file_version: Option<String>,
+    /// Windows PE `ProductVersion` / macOS `CFBundleShortVersionString` (e.g. `1.0.0`).
+    #[arg(long)]
+    product_version: Option<String>,
+    /// Windows PE `FileDescription`.
+    #[arg(long)]
+    file_description: Option<String>,
+    /// Windows PE `CompanyName`.
+    #[arg(long)]
+    company_name: Option<String>,
+    /// Windows PE `ProductName`.
+    #[arg(long)]
+    product_name: Option<String>,
+    /// Windows PE `LegalCopyright`.
+    #[arg(long = "copyright")]
+    legal_copyright: Option<String>,
+    /// Generate a macOS `.app` bundle (auto-enabled on macOS targets when `--windowed` is set).
+    #[arg(long)]
+    macos_bundle: bool,
+    /// Bundle identifier for macOS `Info.plist` (e.g. `com.example.myapp`).
+    #[arg(long)]
+    bundle_id: Option<String>,
     /// Extra data file or directory bundled into `site/` (`SRC=DEST`, repeatable).
     #[arg(long = "add-data", value_name = "SRC=DEST")]
     add_data: Vec<String>,
@@ -310,8 +346,8 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("entry file not found: {}", args.entry_file.display()))?;
 
-    let target = match args.target {
-        Some(t) => t,
+    let target = match &args.target {
+        Some(t) => t.clone(),
         None => host_target()?.to_string(),
     };
     let host = host_target()?.to_string();
@@ -322,17 +358,57 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         .unwrap_or("app")
         .to_string();
     let resolved_entry_kind = resolve_entry_kind(args.entry_kind, args.entry.as_deref());
-    let entry_spec = args.entry.unwrap_or_else(|| match resolved_entry_kind {
-        CliEntryKind::Asgi => format!("{default_stem}:app"),
-        CliEntryKind::Module | CliEntryKind::Script => default_stem.clone(),
-    });
+    let entry_spec = args
+        .entry
+        .clone()
+        .unwrap_or_else(|| match resolved_entry_kind {
+            CliEntryKind::Asgi => format!("{default_stem}:app"),
+            CliEntryKind::Module | CliEntryKind::Script => default_stem.clone(),
+        });
     let entry_module = entry_spec
         .split(':')
         .next()
         .unwrap_or(&default_stem)
         .to_string();
-    let app_name = args.name.unwrap_or_else(|| default_stem.clone());
-    let extra_data = collect_add_data_entries(&args.add_data)?;
+    let app_name = args.name.as_deref().unwrap_or(&default_stem).to_string();
+    let mut extra_data = collect_add_data_entries(&args.add_data)?;
+    let is_windows = target.contains("windows");
+    let is_macos = target.contains("apple-darwin");
+    let windowed = args.windowed && !args.console;
+
+    let exe_name = if is_windows {
+        format!("{app_name}.exe")
+    } else {
+        app_name.clone()
+    };
+
+    let splash_image = if let Some(splash_src) = args.splash.as_deref() {
+        if !splash_src.is_file() {
+            bail!("--splash image not found: {}", splash_src.display());
+        }
+        let ext = splash_src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "bmp" | "png" | "jpg" | "jpeg") {
+            bail!(
+                "--splash supports .bmp/.png/.jpg images, got: {}",
+                splash_src.display()
+            );
+        }
+        let rel = format!("_fast_onepack_splash.{ext}");
+        extra_data.retain(|item| item.rel_path != rel);
+        extra_data.push(AddDataItem {
+            source_path: splash_src.to_path_buf(),
+            rel_path: rel.clone(),
+        });
+        Some(rel)
+    } else {
+        None
+    };
+
+    let version_info = build_version_info(&args, &app_name, &exe_name);
 
     // 1. Resolve python-build-standalone runtime (auto-matching venv version if omitted).
     let t_rt = Instant::now();
@@ -388,7 +464,39 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
     let d_cc = t_cc.elapsed();
 
     // 4. Locate stub executable (console or Windows GUI subsystem).
-    let stub_path = locate_stub(args.stub_path.as_deref(), &target, args.windowed)?;
+    let base_stub_path = locate_stub(args.stub_path.as_deref(), &target, windowed)?;
+    let mut patched_stub_tmp: Option<PathBuf> = None;
+    let stub_path = if is_windows && (args.icon.is_some() || !version_info.is_empty()) {
+        if let Some(icon) = args.icon.as_deref()
+            && !icon.is_file()
+        {
+            bail!("--icon file not found: {}", icon.display());
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fast-onepack-stub-res-{}-{}.exe",
+            std::process::id(),
+            app_name
+        ));
+        fs::copy(&base_stub_path, &tmp).with_context(|| {
+            format!(
+                "failed to stage stub copy {} -> {}",
+                base_stub_path.display(),
+                tmp.display()
+            )
+        })?;
+        if let Err(err) = win_res::apply_windows_resources(
+            &tmp,
+            args.icon.as_deref(),
+            (!version_info.is_empty()).then_some(&version_info),
+        ) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        patched_stub_tmp = Some(tmp.clone());
+        tmp
+    } else {
+        base_stub_path
+    };
 
     // 5. Assemble archive entries & write output.
     let t_pack = Instant::now();
@@ -458,13 +566,29 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         default_host: args.host,
         default_port: args.port,
         uvicorn_options,
+        splash_image,
         entries: Vec::new(),
     };
 
-    let exe_name = if target.contains("windows") {
-        format!("{app_name}.exe")
+    let make_macos_bundle = is_macos && (args.macos_bundle || windowed);
+    let macos_version = args
+        .product_version
+        .as_deref()
+        .or(args.file_version.as_deref())
+        .unwrap_or("0.1.0");
+    let (bundle_root_override, target_out_dir) = if make_macos_bundle {
+        let (app_bundle, macos_dir) = macos_bundle::prepare_macos_app_bundle(
+            &args.out_dir,
+            &macos_bundle::MacosBundleSpec {
+                app_name: &app_name,
+                bundle_id: args.bundle_id.as_deref(),
+                version: macos_version,
+                icon_path: args.icon.as_deref(),
+            },
+        )?;
+        (Some(app_bundle), macos_dir)
     } else {
-        app_name.clone()
+        (None, args.out_dir.clone())
     };
 
     let mut extra_data_paths = std::collections::BTreeSet::new();
@@ -507,7 +631,7 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
                     rel_py_path: None,
                 });
             }
-            let out_path = args.out_dir.join(&exe_name);
+            let out_path = target_out_dir.join(&exe_name);
             write_archive(
                 &out_path,
                 Some(&stub_path),
@@ -515,11 +639,17 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
                 inputs,
                 args.zstd_level,
             )?;
-            out_path
+            #[cfg(unix)]
+            fast_onepack_archive::set_executable_bit(&out_path)?;
+            bundle_root_override.clone().unwrap_or(out_path)
         }
         PackMode::Onedir => {
-            let bundle_dir = args.out_dir.join(&app_name);
-            if bundle_dir.exists() {
+            let bundle_dir = if make_macos_bundle {
+                target_out_dir.clone()
+            } else {
+                args.out_dir.join(&app_name)
+            };
+            if !make_macos_bundle && bundle_dir.exists() {
                 fs::remove_dir_all(&bundle_dir)?;
             }
             fs::create_dir_all(&bundle_dir)?;
@@ -560,16 +690,23 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
 
             let fopk_out = bundle_dir.join("app.fopk");
             write_archive(&fopk_out, None, manifest_template, inputs, args.zstd_level)?;
-            bundle_dir
+            bundle_root_override.clone().unwrap_or(bundle_dir)
         }
     };
+    if let Some(tmp) = patched_stub_tmp.take() {
+        let _ = fs::remove_file(tmp);
+    }
     let d_pack = t_pack.elapsed();
 
     // Copy optional companion executables (e.g. `fast-logd.exe`) beside the final binary.
     if !args.extra_bins.is_empty() {
-        let bin_parent = match pack_mode {
-            PackMode::Onefile => final_output.parent().unwrap_or(&args.out_dir),
-            PackMode::Onedir => final_output.as_path(),
+        let bin_parent = if make_macos_bundle {
+            target_out_dir.as_path()
+        } else {
+            match pack_mode {
+                PackMode::Onefile => final_output.parent().unwrap_or(&args.out_dir),
+                PackMode::Onedir => final_output.as_path(),
+            }
         };
         for bin in &args.extra_bins {
             let fname = bin
@@ -721,6 +858,43 @@ with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
     let _ = std::io::stdout().flush();
     let _ = fs::remove_dir_all(&stage_dir);
     Ok(results)
+}
+
+fn build_version_info(args: &BuildArgs, app_name: &str, exe_name: &str) -> win_res::VersionInfo {
+    let any_explicit = args.file_version.is_some()
+        || args.product_version.is_some()
+        || args.file_description.is_some()
+        || args.company_name.is_some()
+        || args.product_name.is_some()
+        || args.legal_copyright.is_some();
+    if !any_explicit {
+        return win_res::VersionInfo::default();
+    }
+    let file_ver = args
+        .file_version
+        .clone()
+        .or_else(|| args.product_version.clone())
+        .unwrap_or_else(|| "0.1.0.0".to_string());
+    let prod_ver = args
+        .product_version
+        .clone()
+        .unwrap_or_else(|| file_ver.clone());
+    win_res::VersionInfo {
+        file_version: file_ver,
+        product_version: prod_ver,
+        file_description: args
+            .file_description
+            .clone()
+            .unwrap_or_else(|| app_name.to_string()),
+        company_name: args.company_name.clone().unwrap_or_default(),
+        product_name: args
+            .product_name
+            .clone()
+            .unwrap_or_else(|| app_name.to_string()),
+        internal_name: app_name.to_string(),
+        original_filename: exe_name.to_string(),
+        legal_copyright: args.legal_copyright.clone().unwrap_or_default(),
+    }
 }
 
 fn resolve_entry_kind(explicit: Option<CliEntryKind>, entry_spec: Option<&str>) -> CliEntryKind {

@@ -2,3 +2,4 @@ name = "pyqt6"
 triggers = ["PyQt6"]
 include_packages = ["PyQt6"]
 include_dist_info = ["PyQt6", "PyQt6_sip", "PyQt6_Qt6"]
+exclude_asset_prefixes = ["PyQt6/bindings/"]

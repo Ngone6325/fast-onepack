@@ -59,6 +59,12 @@ def main(argv: list[str]) -> int:
         window.close()
         return 0 if payload["counter_text"] == "Clicks: 1" else 1
 
+    try:
+        import _fast_onepack
+
+        _fast_onepack.close_splash()
+    except ImportError:
+        pass
     window.show()
     return app.exec()
 
