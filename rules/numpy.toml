@@ -1,0 +1,45 @@
+name = "numpy"
+triggers = ["numpy"]
+# NumPy bundles OpenBLAS/Fortran shared libraries in sibling `numpy.libs/`
+# (delvewheel on Windows, auditwheel on Linux).
+include_packages = ["numpy"]
+include_libs_dirs = ["numpy.libs"]
+include_dist_info = ["numpy"]
+exclude_modules = [
+    "numpy.tests",
+    "numpy._core.tests",
+    "numpy.core.tests",
+    "numpy.compat.tests",
+    "numpy.distutils",
+    "numpy.f2py.tests",
+    "numpy.fft.tests",
+    "numpy.lib.tests",
+    "numpy.linalg.tests",
+    "numpy.ma.tests",
+    "numpy.matrixlib.tests",
+    "numpy.polynomial.tests",
+    "numpy.random.tests",
+    "numpy.testing",
+    "numpy.typing.tests",
+]
+exclude_asset_prefixes = [
+    "numpy/tests/",
+    "numpy/_core/tests/",
+    "numpy/_core/include/",
+    "numpy/_core/lib/",
+    "numpy/core/tests/",
+    "numpy/core/include/",
+    "numpy/core/lib/",
+    "numpy/compat/tests/",
+    "numpy/distutils/",
+    "numpy/f2py/tests/",
+    "numpy/fft/tests/",
+    "numpy/lib/tests/",
+    "numpy/linalg/tests/",
+    "numpy/ma/tests/",
+    "numpy/matrixlib/tests/",
+    "numpy/polynomial/tests/",
+    "numpy/random/tests/",
+    "numpy/testing/",
+    "numpy/typing/tests/",
+]

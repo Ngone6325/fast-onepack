@@ -1,0 +1,12 @@
+name = "cryptography"
+triggers = ["cryptography"]
+include_packages = ["cryptography", "cffi"]
+include_libs_dirs = ["cryptography.libs"]
+hidden_imports = [
+    "_cffi_backend",
+    "cryptography.hazmat.bindings._rust",
+    "cryptography.hazmat.bindings.openssl.binding",
+    "cryptography.fernet",
+    "cryptography.x509",
+]
+include_dist_info = ["cryptography", "cffi", "pycparser"]

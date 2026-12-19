@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use fast_onepack_analyzer::{AnalyzeRequest, PythonModuleFile, QtTrimOptions, analyze_project};
 use fast_onepack_archive::{
-    ArchiveReader, Codec, DEFAULT_ZSTD_LEVEL, EntryKind, EntrypointKind, InputEntry, InputSource,
-    Manifest, PackMode, write_archive,
+    ArchiveReader, Codec, EntryKind, EntrypointKind, InputEntry, InputSource, Manifest, PackMode,
+    write_archive,
 };
 use fast_onepack_runtime::{
     FetchOptions, RuntimeTrimOptions, cached_runtime_stats, collect_runtime_entries_embedded,
@@ -17,6 +17,7 @@ use fast_onepack_runtime::{
     host_target, list_cached_runtimes,
 };
 
+mod config;
 mod macos_bundle;
 mod win_res;
 
@@ -84,13 +85,13 @@ enum CacheAction {
     Clean,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliMode {
     Onefile,
     Onedir,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliEntryKind {
     Asgi,
     Module,
@@ -99,8 +100,14 @@ enum CliEntryKind {
 
 #[derive(Debug, Parser)]
 struct BuildArgs {
-    /// Entry Python source file (e.g. `examples/fastapi_demo/app.py`).
-    entry_file: PathBuf,
+    /// Entry Python source file (e.g. `examples/fastapi_demo/app.py`; optional when set in config).
+    entry_file: Option<PathBuf>,
+    /// Path to project config file (`fast-onepack.toml` or `pyproject.toml` with `[tool.fast-onepack]`).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Optional `[profiles.<name>]` override table to apply from the config file.
+    #[arg(long)]
+    profile: Option<String>,
     /// Entry specification (`module:attr` for ASGI, or `module` for module/script).
     #[arg(long)]
     entry: Option<String>,
@@ -116,15 +123,15 @@ struct BuildArgs {
     /// Additional application source directory (repeatable).
     #[arg(long = "src")]
     extra_src_dirs: Vec<PathBuf>,
-    /// Packaging mode: self-contained single binary (`onefile`) or directory (`onedir`).
-    #[arg(long, value_enum, default_value_t = CliMode::Onefile)]
-    mode: CliMode,
+    /// Packaging mode: self-contained single binary (`onefile`) or directory (`onedir`) [default: onefile].
+    #[arg(long, value_enum)]
+    mode: Option<CliMode>,
     /// Output application name (without `.exe` extension).
     #[arg(long)]
     name: Option<String>,
-    /// Output directory.
-    #[arg(long, default_value = "dist")]
-    out_dir: PathBuf,
+    /// Output directory [default: dist].
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
     /// Target Python version for `python-build-standalone` (auto-detected from `--venv` if omitted).
     #[arg(long)]
     python: Option<String>,
@@ -155,15 +162,15 @@ struct BuildArgs {
     /// Custom TOML rule file (repeatable).
     #[arg(long = "rules")]
     rule_files: Vec<PathBuf>,
-    /// Default bind host for ASGI apps.
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
-    /// Default bind port for ASGI apps.
-    #[arg(long, default_value_t = 8000)]
-    port: u16,
-    /// Default uvicorn worker count for ASGI apps (can be overridden at runtime via `--workers`).
-    #[arg(long, default_value_t = 1)]
-    workers: u16,
+    /// Default bind host for ASGI apps [default: 127.0.0.1].
+    #[arg(long)]
+    host: Option<String>,
+    /// Default bind port for ASGI apps [default: 8000].
+    #[arg(long)]
+    port: Option<u16>,
+    /// Default uvicorn worker count for ASGI apps (can be overridden at runtime via `--workers`) [default: 1].
+    #[arg(long)]
+    workers: Option<u16>,
     /// Disable import-aware pruning of optional stdlib native/GUI libraries (sqlite3/xml/tkinter).
     #[arg(long)]
     keep_all_stdlib: bool,
@@ -218,9 +225,9 @@ struct BuildArgs {
     /// Optional companion executable(s) copied beside the output binary (e.g. `fast-logd.exe`).
     #[arg(long = "extra-bin")]
     extra_bins: Vec<PathBuf>,
-    /// Zstd compression level (1..=19) for runtime/native/data entries.
-    #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
-    zstd_level: i32,
+    /// Zstd compression level (1..=19) for runtime/native/data entries [default: 3].
+    #[arg(long)]
+    zstd_level: Option<i32>,
 }
 
 fn main() -> Result<()> {
@@ -348,8 +355,20 @@ fn cmd_inspect(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_build(args: BuildArgs) -> Result<()> {
+fn cmd_build(raw_args: BuildArgs) -> Result<()> {
     let t_total = Instant::now();
+    let cwd = std::env::current_dir().context("failed to determine current working directory")?;
+    let (args, loaded_config) = config::resolve_build_args(raw_args, &cwd)?;
+    if let Some(cfg) = &loaded_config {
+        if let Some(profile) = &cfg.profile {
+            eprintln!(
+                "[fast-onepack] using config: {} (profile: {profile})",
+                cfg.path.display()
+            );
+        } else {
+            eprintln!("[fast-onepack] using config: {}", cfg.path.display());
+        }
+    }
     let entry_file = args
         .entry_file
         .canonicalize()
@@ -880,7 +899,11 @@ with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
     Ok(results)
 }
 
-fn build_version_info(args: &BuildArgs, app_name: &str, exe_name: &str) -> win_res::VersionInfo {
+fn build_version_info(
+    args: &config::ResolvedBuildArgs,
+    app_name: &str,
+    exe_name: &str,
+) -> win_res::VersionInfo {
     let any_explicit = args.file_version.is_some()
         || args.product_version.is_some()
         || args.file_description.is_some()

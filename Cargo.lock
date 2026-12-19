@@ -275,7 +275,9 @@ dependencies = [
  "fast-onepack-analyzer",
  "fast-onepack-archive",
  "fast-onepack-runtime",
+ "serde",
  "serde_json",
+ "toml",
  "walkdir",
 ]
 

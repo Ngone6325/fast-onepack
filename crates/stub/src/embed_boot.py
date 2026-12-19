@@ -28,10 +28,11 @@ def _dirname(rel: str) -> str:
 
 
 class FastOnepackLoader:
-    def __init__(self, fullname: str, is_pkg: bool, rel_py_path: str) -> None:
+    def __init__(self, fullname: str, is_pkg: bool, rel_py_path: str, site_dir: str) -> None:
         self._fullname = fullname
         self._is_pkg = is_pkg
         self._rel_py_path = rel_py_path
+        self.path = _join(site_dir, rel_py_path)
 
     def create_module(self, spec):
         return None
@@ -55,6 +56,13 @@ class FastOnepackLoader:
     def get_data(self, path: str) -> bytes:
         with open(path, "rb") as fh:
             return fh.read()
+
+    def get_resource_reader(self, fullname: str):
+        if not self._is_pkg or fullname != self._fullname:
+            return None
+        from importlib.resources.readers import FileReader
+
+        return FileReader(self)
 
 
 class FastOnepackFinder:
@@ -82,7 +90,7 @@ class FastOnepackFinder:
             return None
         is_pkg, rel_py_path = info
         origin = _join(self._site_dir, rel_py_path)
-        loader = FastOnepackLoader(fullname, is_pkg, rel_py_path)
+        loader = FastOnepackLoader(fullname, is_pkg, rel_py_path, self._site_dir)
         spec = _frozen_importlib.ModuleSpec(
             fullname,
             loader,

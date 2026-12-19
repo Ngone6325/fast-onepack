@@ -13,7 +13,7 @@ crates/
 ├── analyzer/  # Parallel Python import scanner + TOML declarative rules + PE/ELF/Mach-O dep inspector (goblin)
 ├── stub/      # Embedded-CPython Rust launchers: console (`fast-onepack-stub`) & Windows GUI (`fast-onepack-stubw`)
 └── cli/       # `fast-onepack` CLI (`build`, `inspect`, `runtime`, `cache`)
-rules/         # Embedded rules for Tkinter, CustomTkinter, PySide6, PyQt6, FastAPI, Starlette, Pydantic v2, Uvicorn, anyio, httptools, fast-logd, fast-gmssld
+rules/         # Embedded rules for Tkinter, CustomTkinter, PySide6, PyQt6, Pillow, requests, certifi, numpy, cryptography, FastAPI, Starlette, Pydantic v2, Uvicorn, anyio, httptools, fast-logd, fast-gmssld
 ```
 
 ## Quick Start
@@ -38,12 +38,35 @@ fast-onepack build examples/fastapi_demo/app.py --entry app:app --venv .venv --m
 # Run with multiple uvicorn workers (Windows & Linux spawn-safe via native --multiprocessing-fork)
 ./dist/demo-api.exe --host 127.0.0.1 --port 8000 --workers 4 --no-access-log
 
+# 4. Build declaratively from `fast-onepack.toml` (auto-discovered in cwd or entry dir,
+#    falling back to `[tool.fast-onepack]` in `pyproject.toml`; supports zero positional args)
+cd examples/tkinter_demo && fast-onepack build
+fast-onepack build --config examples/tkinter_demo/fast-onepack.toml --profile dev
+
 # Inspect archive size breakdown & content hashes
 fast-onepack inspect dist/demo-api.exe
 ```
 
+## Project Configuration (`fast-onepack.toml` / `pyproject.toml`)
+
+`fast-onepack build` reads declarative TOML settings from `--config <PATH>`, or auto-discovers `fast-onepack.toml` (in the current directory, then the entry file's parent directory) before falling back to `[tool.fast-onepack]` in `pyproject.toml`.
+
+- All `BuildArgs` options are supported (including aliases `site_dir`, `src`, `hidden_import`, `include_package`, `exclude`, `rules`, `copyright`, `extra_bin`); unknown keys are rejected.
+- Optional `[profiles.<name>]` (or `[tool.fast-onepack.profiles.<name>]`) tables override base values when selected via `--profile <NAME>`.
+- Relative paths in config (`entry_file`, `venv`, `out_dir`, `icon`, `splash`, `extra_bins`, `rule_files`, `runtime_tarball`, `stub_path`, `extra_site_dirs`, `extra_src_dirs`, and `add_data` SRC) resolve relative to the config file's parent directory; CLI paths remain relative to cwd.
+- Explicit CLI flags always override config values without defaults clobbering config settings, and `entry_file` may be omitted on the CLI when set in config.
+- See [examples/tkinter_demo/fast-onepack.toml](examples/tkinter_demo/fast-onepack.toml) for a sample config with a `[profiles.dev]` override.
+
+## Built-in Library Support
+
+- **Rules**: `tkinter`, `customtkinter`, `pyside6`, `pyqt6`, `pillow`, `requests`, `certifi`, `numpy`, `cryptography`, `fastapi`, `starlette`, `pydantic`, `uvicorn`, `anyio`, `httptools`, `fast_logd`, `fast_gmssld`.
+- **Native sibling `*.libs/` directories**: Rules support `include_libs_dirs` (case-insensitive matching), bundling delvewheel/auditwheel directories such as `numpy.libs/`, `pillow.libs/`, and `cryptography.libs/` alongside package data while trimming test/header/dev assets.
+- **`importlib.resources`**: `FastOnepackLoader` exposes `path` and `get_resource_reader()` backed by `importlib.resources.readers.FileReader`, so packages like `certifi` (`files("certifi").joinpath("cacert.pem")`) resolve directly to extracted on-disk files.
+
 ## Key Flags
 
+- `--config PATH`: Explicit path to `fast-onepack.toml` or `pyproject.toml` (`[tool.fast-onepack]`).
+- `--profile NAME`: Select a `[profiles.<name>]` override table from the active config file.
 - `--windowed` (aliases `--noconsole`, `--gui`): Uses `fast-onepack-stubw.exe` (PE GUI subsystem, no console window) on Windows and installs safe no-op `stdout`/`stderr` writers when streams are detached.
 - `--console`: Explicitly force console subsystem (mutually exclusive with `--windowed`).
 - `--icon PATH`: Embed `.ico` into Windows PE resources (`RT_ICON` / `RT_GROUP_ICON`) or copy `.icns` into macOS `.app/Contents/Resources/`.
@@ -57,6 +80,33 @@ fast-onepack inspect dist/demo-api.exe
 - `--keep-translations`: Retain Qt `translations/*.qm` files when pruning `PySide6` / `PyQt6`.
 - `--keep-opengl-sw`: Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6` / `PyQt6`.
 - `--extra-bin PATH`: Copy companion executables beside the output binary.
+
+## Benchmarks (Windows 11 x64)
+
+Measured on Windows 11 x64 with Python 3.12.10 venv / PBS `3.12.16+20261215` (cached), PyInstaller `6.22.3`, and PySide6 `6.12.1`:
+
+| App / Mode | Tool | Clean Build | 1-line Inc | Size (MiB) | Cold (ms) | Warm Median (ms) | Onedir Strays (`py`/`pyc`/`zip`, total) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Tkinter `onefile` | PyInstaller | 9.26s | 7.66s | 10.57 | 2116.3 | 2063.1 | — |
+| Tkinter `onefile` | **fast-onepack** | **0.50s** | **0.39s** | 14.59 | **1144.1** | **1069.6** | — |
+| Tkinter `onedir` | PyInstaller | 5.72s | 7.01s | 26.80 | 1108.1 | **1017.3** | 0 / 0 / 1 (981) |
+| Tkinter `onedir` | **fast-onepack** | **1.55s** | **2.49s** | 32.76 | **1024.3** | 1023.6 | 1* / 0 / 0 (1290) |
+| PySide6 `onefile` | PyInstaller | 81.26s | — | 35.96 | 2057.0 | 2034.4 | — |
+| PySide6 `onefile` | **fast-onepack** (slimmed) | **0.68s** | — | **31.61** | **1242.7** | **1120.4** | — |
+| PySide6 `onedir` | PyInstaller | 57.00s | — | 94.16 | 1205.2 | 1015.3 | 0 / 0 / 1 (197) |
+| PySide6 `onedir` | **fast-onepack** (slimmed) | **1.40s** | — | **77.22** | **1036.8** | **1013.5** | **0 / 0 / 0 (89)** |
+
+- `*` The single `.py` in Tkinter `onedir` is CPython's own `runtime/tcl/tix8.4.3/pref/WmDefault.py` (0 in app/`site/`). PySide6 `fast-onepack` kept 31 / pruned 2140 files (`platform="windows"`, `qt_plugin_path_set=true`).
+- Key deltas: Tkinter `onefile` build **18.5x** faster (inc **19.6x**), warm startup **1.93x** faster; PySide6 `onefile` build **119.5x** faster, **-12.1%** smaller, warm startup **1.82x** faster; PySide6 `onedir` build **40.7x** faster, **-18.0%** smaller, 108 fewer files.
+
+### Core Library Smoke Test (`libs-smoke.exe`)
+
+Bundled `pillow` `13.0.0`, `numpy` `2.5.5`, `cryptography` `51.0.1`, `certifi` `2026.11.20`, and `requests` `2.34.2` (`urllib3` `2.8.1`, `charset_normalizer` `3.5.3`, `idna` `3.22`) into one Windows `onefile` binary:
+
+- **Build & size**: `2.24s` wall (`2.17s` internal: runtime `0.09s`, analyze `0.08s`, compile `1.67s`, pack `0.33s`), **30.38 MiB** (`31,860,188 B`).
+- **Triggered rules**: `certifi, cryptography, numpy, pillow, requests` (1120 archive entries; runtime 6.04 MiB, native 16.01 MiB, data 0.33 MiB, bytecode 7.02 MiB packed; stub offset `760320 B`).
+- **Checks (`exit=0`)**: Pillow PNG/JPEG round-trip, `numpy` `np.dot` + `np.linalg.svd` via `numpy.libs/` DLLs (`max err 7.55e-15`), `cryptography` Fernet + SHA256 + EC X509, `certifi.where()` resolving `cacert.pem` (`223,646 B`) via `importlib.resources` with `ssl_ctx_ok=true` and `local_http_ok=true`.
+- **Startup**: first run post-rebuild `1701.2 ms` (reusing `extract_hash=2e862daad87fab5c`), warm median `972.4 ms`.
 
 ## License
 

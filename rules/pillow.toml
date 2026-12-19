@@ -1,0 +1,16 @@
+name = "pillow"
+triggers = ["PIL"]
+# Pillow loads image plugins dynamically from `PIL/` and links shared libraries
+# from sibling `pillow.libs/` (delvewheel on Windows, auditwheel on Linux).
+include_packages = ["PIL"]
+include_libs_dirs = ["pillow.libs"]
+hidden_imports = [
+    "PIL.Image",
+    "PIL.PngImagePlugin",
+    "PIL.JpegImagePlugin",
+    "PIL.BmpImagePlugin",
+    "PIL.GifImagePlugin",
+    "PIL.TiffImagePlugin",
+    "PIL.WebPImagePlugin",
+]
+include_dist_info = ["pillow"]

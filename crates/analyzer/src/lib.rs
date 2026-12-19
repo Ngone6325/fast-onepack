@@ -188,6 +188,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
     let mut modules_map: BTreeMap<String, PythonModuleFile> = BTreeMap::new();
     let mut assets_map: BTreeMap<String, SiteAssetFile> = BTreeMap::new();
     let mut dist_info_prefixes: BTreeSet<String> = BTreeSet::new();
+    let mut libs_dirs: BTreeSet<String> = BTreeSet::new();
     let mut triggered_rules = BTreeSet::new();
     let mut forced_packages: BTreeSet<String> = req.include_packages.iter().cloned().collect();
     let mut seen_imports: BTreeSet<String> = BTreeSet::new();
@@ -252,6 +253,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                 &pkg,
                 &site_dirs,
                 &index,
+                &excludes,
                 &excluded_asset_prefixes,
                 &mut modules_map,
                 &mut assets_map,
@@ -323,6 +325,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                     || mod_name.starts_with("PySide6.")
                     || mod_name == "PyQt6"
                     || mod_name.starts_with("PyQt6.");
+                let is_pil_gui_bridge = is_optional_pillow_gui_bridge(&mod_name);
                 for stmt in &stmts {
                     if !is_qt_internal
                         && stmt.names.iter().any(|n| n == "*")
@@ -331,9 +334,11 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                         qt_wildcards.insert(stmt.module.clone());
                     }
                     for target in resolve_import_targets(stmt, &mod_name, is_pkg) {
-                        if let Some(top) = target.split('.').next() {
-                            visited_top_levels.insert(top.to_string());
+                        let target_top = target.split('.').next().unwrap_or(&target);
+                        if is_pil_gui_bridge && is_optional_gui_target(target_top) {
+                            continue;
                         }
+                        visited_top_levels.insert(target_top.to_string());
                         if !is_qt_internal {
                             qt_imported_modules.insert(target.clone());
                         }
@@ -380,6 +385,12 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                         excluded_asset_prefixes.push(norm);
                     }
                 }
+                for lib_dir in &rule.include_libs_dirs {
+                    let norm = normalize_libs_dir(lib_dir);
+                    if !norm.is_empty() {
+                        libs_dirs.insert(norm);
+                    }
+                }
             }
         }
 
@@ -392,6 +403,13 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         {
             break;
         }
+    }
+
+    // Ensure rule-driven exclusions also apply when a package was collected before its rule fired
+    // (e.g. via explicit `--include-package`).
+    modules_map.retain(|m, _| m == &req.entry_module || !is_excluded(m, &excludes));
+    if !excluded_asset_prefixes.is_empty() {
+        assets_map.retain(|rel, _| !is_excluded_asset(rel, &excluded_asset_prefixes));
     }
 
     // 4. Also grab any native extensions directly at top-level of site-packages whose module name was imported.
@@ -421,7 +439,14 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         }
     }
 
-    // 5. Collect matching `*.dist-info` metadata directories (needed for importlib.metadata.version()).
+    // 5. Collect sibling `*.libs` shared-library dirs and matching `*.dist-info` metadata dirs
+    //    (needed for delvewheel/auditwheel wheels and importlib.metadata.version()).
+    collect_libs_dirs(
+        &site_dirs,
+        &libs_dirs,
+        &excluded_asset_prefixes,
+        &mut assets_map,
+    );
     collect_dist_info(&site_dirs, &dist_info_prefixes, &mut assets_map);
 
     // 5b. On-demand dependency-closure pruning for PySide6 / PyQt6 bundles.
@@ -604,6 +629,7 @@ fn collect_whole_package(
     pkg: &str,
     site_dirs: &[PathBuf],
     index: &ModuleIndex,
+    excludes: &BTreeSet<String>,
     excluded_asset_prefixes: &[String],
     modules_map: &mut BTreeMap<String, PythonModuleFile>,
     assets_map: &mut BTreeMap<String, SiteAssetFile>,
@@ -612,7 +638,7 @@ fn collect_whole_package(
 ) {
     let prefix = format!("{pkg}.");
     for (mod_name, info) in &index.modules {
-        if mod_name == pkg || mod_name.starts_with(&prefix) {
+        if (mod_name == pkg || mod_name.starts_with(&prefix)) && !is_excluded(mod_name, excludes) {
             modules_map
                 .entry(mod_name.clone())
                 .or_insert_with(|| PythonModuleFile {
@@ -678,6 +704,60 @@ fn collect_whole_package(
                             executable: is_exec_asset(&fname),
                         });
                 }
+            }
+        }
+    }
+}
+
+fn collect_libs_dirs(
+    site_dirs: &[PathBuf],
+    libs_dirs: &BTreeSet<String>,
+    excluded_asset_prefixes: &[String],
+    assets_map: &mut BTreeMap<String, SiteAssetFile>,
+) {
+    if libs_dirs.is_empty() {
+        return;
+    }
+    for sp in site_dirs {
+        let Ok(entries) = fs::read_dir(sp) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if !libs_dirs.contains(&dir_name.to_ascii_lowercase()) {
+                continue;
+            }
+            for item in WalkDir::new(&path)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if !item.file_type().is_file() {
+                    continue;
+                }
+                let file_path = item.path();
+                let Ok(rel) = file_path.strip_prefix(sp) else {
+                    continue;
+                };
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                if rel_slash.contains("/__pycache__/")
+                    || is_excluded_asset(&rel_slash, excluded_asset_prefixes)
+                {
+                    continue;
+                }
+                let is_native = is_native_ext(&rel_slash);
+                assets_map
+                    .entry(rel_slash.clone())
+                    .or_insert_with(|| SiteAssetFile {
+                        source_path: file_path.to_path_buf(),
+                        executable: is_exec_asset(&rel_slash),
+                        rel_path: rel_slash,
+                        is_native,
+                    });
             }
         }
     }
@@ -774,9 +854,41 @@ fn is_excluded_asset(rel_slash: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|p| lower.starts_with(p))
 }
 
+fn is_optional_pillow_gui_bridge(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "PIL.ImageQt" | "PIL.ImageTk" | "PIL._tkinter_finder"
+    )
+}
+
+fn is_optional_gui_target(top: &str) -> bool {
+    matches!(
+        top,
+        "tkinter" | "_tkinter" | "PySide6" | "PyQt6" | "shiboken6"
+    )
+}
+
+fn normalize_libs_dir(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains(['/', '\\']) {
+        return String::new();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
 fn is_excluded(mod_name: &str, excludes: &BTreeSet<String>) -> bool {
     let top = mod_name.split('.').next().unwrap_or(mod_name);
-    excludes.contains(mod_name) || excludes.contains(top)
+    if excludes.contains(mod_name) || excludes.contains(top) {
+        return true;
+    }
+    let mut rest = mod_name;
+    while let Some((prefix, _)) = rest.rsplit_once('.') {
+        if excludes.contains(prefix) {
+            return true;
+        }
+        rest = prefix;
+    }
+    false
 }
 
 fn normalize_dist_name(name: &str) -> String {
@@ -975,5 +1087,351 @@ mod tests {
             "PySide6/metatypes_extra/a.bin",
             &prefixes
         ));
+    }
+
+    #[test]
+    fn normalize_libs_dir_and_dotted_module_excludes() {
+        assert_eq!(normalize_libs_dir("Pillow.libs/"), "pillow.libs");
+        assert_eq!(normalize_libs_dir(r" numpy.libs\ "), "numpy.libs");
+        assert_eq!(normalize_libs_dir("../escape"), "");
+        assert_eq!(normalize_libs_dir("a/b.libs"), "");
+        assert_eq!(normalize_libs_dir("."), "");
+
+        let excludes: BTreeSet<String> = ["numpy.testing", "numpy.f2py.tests"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(is_excluded("numpy.testing", &excludes));
+        assert!(is_excluded("numpy.testing._private.utils", &excludes));
+        assert!(is_excluded("numpy.f2py.tests.test_f2py", &excludes));
+        assert!(!is_excluded("numpy.testing_extra", &excludes));
+        assert!(!is_excluded("numpy.f2py.crackfortran", &excludes));
+    }
+
+    #[test]
+    fn pillow_rule_collects_sibling_libs_dir_case_insensitively() {
+        let tmp = temp_dir("pillow-libs");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(sp_dir.join("PIL")).unwrap();
+        fs::create_dir_all(sp_dir.join("Pillow.libs")).unwrap();
+        fs::create_dir_all(sp_dir.join("pillow-11.0.0.dist-info")).unwrap();
+
+        let entry = app_dir.join("img.py");
+        fs::write(&entry, "from PIL import Image\n").unwrap();
+        fs::write(sp_dir.join("PIL/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("PIL/Image.py"), "").unwrap();
+        fs::write(sp_dir.join("PIL/JpegImagePlugin.py"), "").unwrap();
+        fs::write(sp_dir.join("PIL/_imaging.cp312-win_amd64.pyd"), b"not-a-pe").unwrap();
+        fs::write(sp_dir.join("Pillow.libs/libjpeg-abc.dll"), b"not-a-pe").unwrap();
+        fs::write(
+            sp_dir.join("Pillow.libs/.load-order-pillow-11.0.0"),
+            "libjpeg-abc.dll\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("pillow-11.0.0.dist-info/METADATA"),
+            "Name: pillow\nVersion: 11.0.0\n",
+        )
+        .unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "img".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        assert!(res.triggered_rules.iter().any(|r| r == "pillow"));
+        assert!(
+            res.modules
+                .iter()
+                .any(|m| m.module_name == "PIL.JpegImagePlugin")
+        );
+        assert!(
+            res.assets
+                .iter()
+                .any(|a| a.is_native && a.rel_path == "PIL/_imaging.cp312-win_amd64.pyd")
+        );
+        assert!(
+            res.assets
+                .iter()
+                .any(|a| a.is_native && a.rel_path == "Pillow.libs/libjpeg-abc.dll")
+        );
+        assert!(
+            res.assets
+                .iter()
+                .any(|a| !a.is_native && a.rel_path == "Pillow.libs/.load-order-pillow-11.0.0")
+        );
+        assert!(
+            res.assets
+                .iter()
+                .any(|a| a.rel_path == "pillow-11.0.0.dist-info/METADATA")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn numpy_rule_keeps_runtime_and_libs_and_prunes_tests_and_headers() {
+        let tmp = temp_dir("numpy-rule");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        for dir in [
+            "numpy/_core/tests/data",
+            "numpy/_core/include/numpy",
+            "numpy/_core/lib",
+            "numpy/core/include/numpy",
+            "numpy/f2py/tests",
+            "numpy/random/tests",
+            "numpy/testing/_private",
+            "numpy/distutils",
+            "numpy.libs",
+            "numpy-2.1.0.dist-info",
+        ] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("calc.py");
+        fs::write(&entry, "X = 1\n").unwrap();
+        fs::write(sp_dir.join("numpy/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("numpy/_core/__init__.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("numpy/_core/_multiarray_umath.cp312-win_amd64.pyd"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("numpy.libs/libscipy_openblas64_.dll"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("numpy.libs/.load-order-numpy-2.1.0"),
+            "openblas\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("numpy/_core/tests/test_api.py"), "").unwrap();
+        fs::write(sp_dir.join("numpy/_core/tests/data/fixture.npz"), b"data").unwrap();
+        fs::write(
+            sp_dir.join("numpy/_core/include/numpy/arrayobject.h"),
+            "/*h*/",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("numpy/_core/lib/npymath.lib"), b"lib").unwrap();
+        fs::write(sp_dir.join("numpy/core/include/numpy/old.h"), "/*h*/").unwrap();
+        fs::write(sp_dir.join("numpy/f2py/tests/test_f2py.py"), "").unwrap();
+        fs::write(sp_dir.join("numpy/random/tests/data.csv"), "a,b\n").unwrap();
+        fs::write(sp_dir.join("numpy/testing/_private/utils.py"), "").unwrap();
+        fs::write(sp_dir.join("numpy/distutils/core.py"), "").unwrap();
+        fs::write(
+            sp_dir.join("numpy-2.1.0.dist-info/METADATA"),
+            "Name: numpy\nVersion: 2.1.0\n",
+        )
+        .unwrap();
+
+        // Explicitly pass `include_packages = ["numpy"]` without importing numpy in `calc.py`
+        // to exercise post-loop pruning when the package is collected before its rule fires.
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "calc".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec!["numpy".into()],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        assert!(res.triggered_rules.iter().any(|r| r == "numpy"));
+        let mods: BTreeSet<&str> = res.modules.iter().map(|m| m.module_name.as_str()).collect();
+        let assets: BTreeSet<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        assert!(mods.contains("numpy"));
+        assert!(mods.contains("numpy._core"));
+        assert!(!mods.contains("numpy._core.tests.test_api"));
+        assert!(!mods.contains("numpy.f2py.tests.test_f2py"));
+        assert!(!mods.contains("numpy.testing._private.utils"));
+        assert!(!mods.contains("numpy.distutils.core"));
+
+        assert!(assets.contains("numpy/_core/_multiarray_umath.cp312-win_amd64.pyd"));
+        assert!(assets.contains("numpy.libs/libscipy_openblas64_.dll"));
+        assert!(assets.contains("numpy.libs/.load-order-numpy-2.1.0"));
+        assert!(assets.contains("numpy-2.1.0.dist-info/METADATA"));
+        assert!(!assets.contains("numpy/_core/tests/data/fixture.npz"));
+        assert!(!assets.contains("numpy/_core/include/numpy/arrayobject.h"));
+        assert!(!assets.contains("numpy/_core/lib/npymath.lib"));
+        assert!(!assets.contains("numpy/core/include/numpy/old.h"));
+        assert!(!assets.contains("numpy/random/tests/data.csv"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn requests_certifi_and_cryptography_rules_collect_certs_and_native_bindings() {
+        let tmp = temp_dir("net-crypto");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        for dir in [
+            "requests",
+            "urllib3/util",
+            "charset_normalizer",
+            "idna",
+            "certifi",
+            "cryptography/hazmat/bindings/openssl",
+            "cryptography.libs",
+            "cffi",
+            "requests-2.32.3.dist-info",
+            "certifi-2024.8.30.dist-info",
+            "cryptography-43.0.1.dist-info",
+        ] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("net.py");
+        fs::write(&entry, "import requests\nimport cryptography\n").unwrap();
+        for py in [
+            "requests/__init__.py",
+            "urllib3/__init__.py",
+            "urllib3/util/retry.py",
+            "charset_normalizer/__init__.py",
+            "idna/__init__.py",
+            "certifi/__init__.py",
+            "cryptography/__init__.py",
+            "cryptography/fernet.py",
+            "cryptography/hazmat/bindings/openssl/binding.py",
+            "cffi/__init__.py",
+        ] {
+            fs::write(sp_dir.join(py), "").unwrap();
+        }
+        fs::write(
+            sp_dir.join("certifi/cacert.pem"),
+            "-----BEGIN CERTIFICATE-----\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("charset_normalizer/md__mypyc.cp312-win_amd64.pyd"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("cryptography/hazmat/bindings/_rust.pyd"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("cryptography.libs/libssl-3.dll"), b"not-a-pe").unwrap();
+        fs::write(
+            sp_dir.join("_cffi_backend.cp312-win_amd64.pyd"),
+            b"not-a-pe",
+        )
+        .unwrap();
+        for di in [
+            "requests-2.32.3.dist-info/METADATA",
+            "certifi-2024.8.30.dist-info/METADATA",
+            "cryptography-43.0.1.dist-info/METADATA",
+        ] {
+            fs::write(sp_dir.join(di), "Name: pkg\n").unwrap();
+        }
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "net".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        let rules: BTreeSet<&str> = res.triggered_rules.iter().map(String::as_str).collect();
+        assert!(rules.contains("requests"));
+        assert!(rules.contains("certifi"));
+        assert!(rules.contains("cryptography"));
+
+        let assets: BTreeSet<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        assert!(assets.contains("certifi/cacert.pem"));
+        assert!(assets.contains("charset_normalizer/md__mypyc.cp312-win_amd64.pyd"));
+        assert!(assets.contains("cryptography/hazmat/bindings/_rust.pyd"));
+        assert!(assets.contains("cryptography.libs/libssl-3.dll"));
+        assert!(assets.contains("_cffi_backend.cp312-win_amd64.pyd"));
+        assert!(assets.contains("requests-2.32.3.dist-info/METADATA"));
+        assert!(assets.contains("certifi-2024.8.30.dist-info/METADATA"));
+        assert!(assets.contains("cryptography-43.0.1.dist-info/METADATA"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pillow_gui_bridges_and_yaml_do_not_over_trigger_rules() {
+        let tmp = temp_dir("no-over-trigger");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        for dir in ["PIL", "yaml", "tkinter", "PySide6", "PyQt6", "uvicorn"] {
+            fs::create_dir_all(sp_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let entry = app_dir.join("app.py");
+        fs::write(&entry, "from PIL import Image\nimport yaml\n").unwrap();
+        fs::write(sp_dir.join("PIL/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("PIL/Image.py"), "").unwrap();
+        fs::write(sp_dir.join("PIL/ImageTk.py"), "import tkinter\n").unwrap();
+        fs::write(sp_dir.join("PIL/_tkinter_finder.py"), "import tkinter\n").unwrap();
+        fs::write(
+            sp_dir.join("PIL/ImageQt.py"),
+            "from PyQt6.QtCore import QBuffer\nfrom PySide6.QtGui import QImage\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("yaml/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("tkinter/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("PySide6/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("PyQt6/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("uvicorn/__init__.py"), "").unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        let rules: BTreeSet<&str> = res.triggered_rules.iter().map(String::as_str).collect();
+        assert!(rules.contains("pillow"));
+        assert!(!rules.contains("tkinter"));
+        assert!(!rules.contains("pyside6"));
+        assert!(!rules.contains("pyqt6"));
+        assert!(!rules.contains("httptools"));
+        assert!(!rules.contains("uvicorn"));
+
+        let tops: BTreeSet<&str> = res.visited_top_levels.iter().map(String::as_str).collect();
+        assert!(!tops.contains("tkinter"));
+        assert!(!tops.contains("PySide6"));
+        assert!(!tops.contains("PyQt6"));
+        assert!(!tops.contains("uvicorn"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

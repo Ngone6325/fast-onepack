@@ -17,9 +17,11 @@
   - 自动匹配目标平台与 Python 版本，校验 `SHA256SUMS` 并本地缓存；非 GUI 服务继续剔除 Tcl/Tk（FastAPI 示例维持 ~15.2 MiB）；
   - 检测到 `tkinter` / `_tkinter` / `turtle` / `customtkinter` 时自动保留 `tcl/`、`tk`、`_tkinter` 与 `Lib/tkinter` 并使用独立的 `-tk` 字节码缓存，启动时自动设置 `TCL_LIBRARY`、`TK_LIBRARY`；
   - 检测到 `PySide6` / `PyQt6` 时自动收集完整包与插件，并在启动时自动配置 `QT_PLUGIN_PATH`、`QML2_IMPORT_PATH` 与 Windows DLL 搜索路径。
-- **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；内置 `tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld` TOML 规则。
+- **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；内置 `tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`pillow`、`requests`、`certifi`、`numpy`、`cryptography`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld` TOML 规则；支持 `include_libs_dirs` 自动收集 `numpy.libs/`、`pillow.libs/`、`cryptography.libs/` 等同级原生库目录（大小写不敏感匹配）；`FastOnepackLoader` 实现 `get_resource_reader()`（基于 `importlib.resources.readers.FileReader`），确保 `certifi.where()` 等 `importlib.resources` 调用直接指向落盘资源文件。
+- **声明式项目配置文件（`fast-onepack.toml` / `pyproject.toml`）**：支持 `--config <PATH>` 与 `--profile <NAME>`，省略 `--config` 时按顺序自动发现 `cwd/fast-onepack.toml` → `entry_dir/fast-onepack.toml` → `cwd/pyproject.toml`（仅含 `[tool.fast-onepack]`）→ `entry_dir/pyproject.toml`；支持所有 `BuildArgs` 字段（含 `site_dir`/`src`/`hidden_import`/`include_package`/`exclude`/`rules`/`copyright`/`extra_bin` 别名）并拒绝未知键；配置内相对路径（含 `add_data` 的 SRC）按配置文件目录解析；CLI 参数始终优先且默认参数不会覆盖配置，配置已指定 `entry_file` 时可零位置参数直接执行 `fast-onepack build`。示例见 [examples/tkinter_demo/fast-onepack.toml](examples/tkinter_demo/fast-onepack.toml)。
 
 - **常用新增参数**：
+  - `--config <PATH>` / `--profile <NAME>`：指定配置文件并应用 `[profiles.<name>]` 覆盖配置；
   - `--windowed`（别名 `--noconsole`、`--gui`）/ `--console`：互斥切换无黑窗 GUI 与控制台子系统；
   - `--icon <PATH>`：Windows 写入 PE `.ico` 资源（`RT_ICON` / `RT_GROUP_ICON`），macOS `.app` 拷入 `.icns`；
   - `--splash <PATH>`：Windows 原生启动闪屏（`.bmp`/`.png`/`.jpg`，内置 Win32 + GDI+ 零额外依赖；业务就绪后可调用 `_fast_onepack.close_splash()` 关闭，退出自动关闭，自动跳过 `--multiprocessing-fork` 子进程）；
@@ -46,15 +48,46 @@ cargo build --workspace --release
 .\target\release\fast-onepack.exe build examples/fastapi_demo/app.py `
   --entry app:app --venv .venv --mode onefile --name demo-api
 
-# 5. 查看归档结构与压缩率
+# 5. 使用配置文件零参数构建或切换 profile
+Push-Location examples/tkinter_demo; ..\..\target\release\fast-onepack.exe build; Pop-Location
+.\target\release\fast-onepack.exe build --config examples/tkinter_demo/fast-onepack.toml --profile dev
+
+# 6. 查看归档结构与压缩率
 .\target\release\fast-onepack.exe inspect dist\demo-api.exe
 
-# 6. 运行时与缓存管理
+# 7. 运行时与缓存管理
 .\target\release\fast-onepack.exe runtime fetch --python 3.12
 .\target\release\fast-onepack.exe runtime list
 .\target\release\fast-onepack.exe cache info
 .\target\release\fast-onepack.exe cache clean
 ```
+
+## 基准对比（Windows 11 x64）
+
+测试环境：Windows 11 x64，Python 3.12.10 venv / PBS `3.12.16+20261215`（本地缓存），PyInstaller `6.22.3`，PySide6 `6.12.1`：
+
+| 应用 / 模式 | 工具 | 首次构建 | 1 行增量 | 体积 (MiB) | 冷启 (ms) | 热启中位 (ms) | Onedir 残留 (`py`/`pyc`/`zip`, 文件数) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Tkinter `onefile` | PyInstaller | 9.26s | 7.66s | 10.57 | 2116.3 | 2063.1 | — |
+| Tkinter `onefile` | **fast-onepack** | **0.50s** | **0.39s** | 14.59 | **1144.1** | **1069.6** | — |
+| Tkinter `onedir` | PyInstaller | 5.72s | 7.01s | 26.80 | 1108.1 | **1017.3** | 0 / 0 / 1 (981) |
+| Tkinter `onedir` | **fast-onepack** | **1.55s** | **2.49s** | 32.76 | **1024.3** | 1023.6 | 1* / 0 / 0 (1290) |
+| PySide6 `onefile` | PyInstaller | 81.26s | — | 35.96 | 2057.0 | 2034.4 | — |
+| PySide6 `onefile` | **fast-onepack**（按需裁剪） | **0.68s** | — | **31.61** | **1242.7** | **1120.4** | — |
+| PySide6 `onedir` | PyInstaller | 57.00s | — | 94.16 | 1205.2 | 1015.3 | 0 / 0 / 1 (197) |
+| PySide6 `onedir` | **fast-onepack**（按需裁剪） | **1.40s** | — | **77.22** | **1036.8** | **1013.5** | **0 / 0 / 0 (89)** |
+
+- `*` Tkinter `onedir` 中唯一 `.py` 来自 CPython 自带 `runtime/tcl/tix8.4.3/pref/WmDefault.py`（业务与 `site/` 目录为 0）。PySide6 `fast-onepack` 保留 31 / 裁剪 2140 个文件（`platform="windows"`，`qt_plugin_path_set=true`）。
+- 核心提升：Tkinter `onefile` 构建快 **18.5x**（增量 **19.6x**）、热启快 **1.93x**；PySide6 `onefile` 构建快 **119.5x**、体积小 **12.1%**、热启快 **1.82x**；PySide6 `onedir` 构建快 **40.7x**、体积小 **18.0%**、少 108 个文件。
+
+### 常用库实测（`libs-smoke.exe`）
+
+单个 Windows `onefile` 产物同时打包 `pillow` `13.0.0`、`numpy` `2.5.5`、`cryptography` `51.0.1`、`certifi` `2026.11.20`、`requests` `2.34.2`（`urllib3` `2.8.1`、`charset_normalizer` `3.5.3`、`idna` `3.22`）：
+
+- **构建与体积**：墙钟 `2.24s`（内部 `2.17s`：runtime `0.09s`、analyze `0.08s`、compile `1.67s`、pack `0.33s`），**30.38 MiB**（`31,860,188 B`）。
+- **触发规则**：`certifi, cryptography, numpy, pillow, requests`（共 1120 条目；压缩后 runtime 6.04 MiB、native 16.01 MiB、data 0.33 MiB、bytecode 7.02 MiB；stub offset `760320 B`）。
+- **实测结果（`exit=0`）**：Pillow PNG/JPEG 往返、`numpy` `np.dot` + `np.linalg.svd`（加载 `numpy.libs/` DLL，`max err 7.55e-15`）、`cryptography` Fernet/SHA256/EC X509、`certifi.where()` 经 `importlib.resources` 解析 `cacert.pem`（`223,646 B`）且 `ssl_ctx_ok=true`、`local_http_ok=true`。
+- **启动耗时**：重建后首次 `1701.2 ms`（复用 `extract_hash=2e862daad87fab5c`），热启中位 `972.4 ms`。
 
 ## 开源协议
 

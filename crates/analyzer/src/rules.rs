@@ -40,6 +40,10 @@ pub struct PackageRule {
     /// Slash-normalized package asset path prefixes to omit (e.g. dev headers/metatypes).
     #[serde(default)]
     pub exclude_asset_prefixes: Vec<String>,
+    /// Sibling shared-library directories inside `site-packages` (e.g. `numpy.libs`, `pillow.libs`),
+    /// matched case-insensitively and collected recursively as assets.
+    #[serde(default)]
+    pub include_libs_dirs: Vec<String>,
 }
 
 const BUILTIN_RULES: &[(&str, &str)] = &[
@@ -73,6 +77,17 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
     ),
     ("pyside6.toml", include_str!("../../../rules/pyside6.toml")),
     ("pyqt6.toml", include_str!("../../../rules/pyqt6.toml")),
+    ("pillow.toml", include_str!("../../../rules/pillow.toml")),
+    (
+        "requests.toml",
+        include_str!("../../../rules/requests.toml"),
+    ),
+    ("certifi.toml", include_str!("../../../rules/certifi.toml")),
+    ("numpy.toml", include_str!("../../../rules/numpy.toml")),
+    (
+        "cryptography.toml",
+        include_str!("../../../rules/cryptography.toml"),
+    ),
 ];
 
 /// Load all built-in declarative rules compiled into the binary.
@@ -118,6 +133,54 @@ mod tests {
         assert!(rules.iter().any(|r| r.name == "customtkinter"));
         assert!(rules.iter().any(|r| r.name == "pyside6"));
         assert!(rules.iter().any(|r| r.name == "pyqt6"));
+
+        let pillow = rules.iter().find(|r| r.name == "pillow").unwrap();
+        assert_eq!(pillow.triggers, vec!["PIL"]);
+        assert_eq!(pillow.include_packages, vec!["PIL"]);
+        assert_eq!(pillow.include_libs_dirs, vec!["pillow.libs"]);
+        assert_eq!(pillow.include_dist_info, vec!["pillow"]);
+
+        let requests = rules.iter().find(|r| r.name == "requests").unwrap();
+        assert!(requests.include_packages.iter().any(|p| p == "urllib3"));
+        assert!(
+            requests
+                .include_packages
+                .iter()
+                .any(|p| p == "charset_normalizer")
+        );
+        assert!(requests.include_packages.iter().any(|p| p == "idna"));
+        assert!(requests.include_packages.iter().any(|p| p == "certifi"));
+
+        let certifi = rules.iter().find(|r| r.name == "certifi").unwrap();
+        assert!(certifi.triggers.iter().any(|t| t == "certifi"));
+        assert_eq!(certifi.include_packages, vec!["certifi"]);
+
+        let numpy = rules.iter().find(|r| r.name == "numpy").unwrap();
+        assert_eq!(numpy.include_libs_dirs, vec!["numpy.libs"]);
+        assert!(numpy.exclude_modules.iter().any(|m| m == "numpy.testing"));
+        assert!(numpy.exclude_modules.iter().any(|m| m == "numpy.distutils"));
+        assert!(
+            numpy
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "numpy/_core/include/")
+        );
+        assert!(
+            numpy
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "numpy/_core/lib/")
+        );
+
+        let crypto = rules.iter().find(|r| r.name == "cryptography").unwrap();
+        assert!(crypto.include_packages.iter().any(|p| p == "cryptography"));
+        assert!(crypto.hidden_imports.iter().any(|h| h == "_cffi_backend"));
+        assert!(
+            crypto
+                .include_libs_dirs
+                .iter()
+                .any(|d| d == "cryptography.libs")
+        );
     }
 
     #[test]
@@ -137,12 +200,14 @@ include_packages = ["my_pkg"]
 hidden_imports = ["my_pkg.plugin"]
 include_dist_info = ["my-pkg"]
 exclude_modules = ["my_pkg.tests"]
+include_libs_dirs = ["my_pkg.libs"]
 "#,
         )
         .unwrap();
         let rule = load_rule_file(&good).unwrap();
         assert_eq!(rule.name, "custom");
         assert_eq!(rule.hidden_imports, vec!["my_pkg.plugin"]);
+        assert_eq!(rule.include_libs_dirs, vec!["my_pkg.libs"]);
 
         let bad = tmp.join("bad.toml");
         fs::write(&bad, "name = [not a string").unwrap();

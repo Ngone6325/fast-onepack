@@ -1,0 +1,21 @@
+name = "requests"
+triggers = ["requests"]
+include_packages = [
+    "requests",
+    "urllib3",
+    "charset_normalizer",
+    "idna",
+    "certifi",
+]
+hidden_imports = [
+    "charset_normalizer.md__mypyc",
+    "urllib3.util.retry",
+    "urllib3.util.ssl_",
+]
+include_dist_info = [
+    "requests",
+    "urllib3",
+    "charset_normalizer",
+    "idna",
+    "certifi",
+]

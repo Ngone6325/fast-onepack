@@ -1,0 +1,5 @@
+name = "certifi"
+triggers = ["certifi", "requests", "urllib3", "httpx"]
+# Preserve `certifi/cacert.pem` on disk so `certifi.where()` works for TLS verification.
+include_packages = ["certifi"]
+include_dist_info = ["certifi"]
