@@ -1,0 +1,11 @@
+name = "starlette"
+triggers = ["starlette", "fastapi"]
+include_packages = ["starlette"]
+hidden_imports = [
+    "starlette.middleware",
+    "starlette.middleware.errors",
+    "starlette.middleware.exceptions",
+    "starlette.responses",
+    "starlette.routing",
+]
+include_dist_info = ["starlette"]

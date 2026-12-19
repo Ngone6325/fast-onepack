@@ -1,0 +1,20 @@
+name = "fastapi"
+triggers = ["fastapi"]
+include_packages = ["fastapi", "annotated_doc", "opentelemetry"]
+hidden_imports = [
+    "fastapi.middleware",
+    "fastapi.middleware.cors",
+    "fastapi.responses",
+    "fastapi.security",
+    "fastapi.openapi",
+    "fastapi.openapi.docs",
+    "fastapi.openapi.utils",
+]
+include_dist_info = [
+    "fastapi",
+    "annotated_doc",
+    "annotated_types",
+    "opentelemetry_api",
+    "typing_extensions",
+    "typing_inspection",
+]

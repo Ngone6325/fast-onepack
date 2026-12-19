@@ -1,0 +1,8 @@
+name = "httptools"
+triggers = ["uvicorn", "httptools", "uvloop", "websockets", "watchfiles", "dotenv", "yaml"]
+include_packages = ["httptools", "dotenv", "yaml", "websockets", "uvloop"]
+hidden_imports = [
+    "uvicorn.protocols.http.httptools_impl",
+    "uvicorn.loops.uvloop",
+]
+include_dist_info = ["httptools", "python_dotenv", "pyyaml", "websockets", "uvloop"]

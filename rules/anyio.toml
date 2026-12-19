@@ -1,0 +1,8 @@
+name = "anyio"
+triggers = ["anyio", "starlette", "fastapi"]
+include_packages = ["anyio", "sniffio", "idna"]
+hidden_imports = [
+    "anyio._backends",
+    "anyio._backends._asyncio",
+]
+include_dist_info = ["anyio", "sniffio", "idna"]

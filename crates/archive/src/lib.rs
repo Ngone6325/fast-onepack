@@ -1,0 +1,747 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+
+use flate2::Compression as FlateCompression;
+use flate2::write::ZlibEncoder;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+/// Archive trailer magic bytes (version 1).
+pub const FOOTER_MAGIC: &[u8; 8] = b"FOPK\x01\x00\x00\x00";
+/// Fixed archive footer size in bytes.
+pub const FOOTER_LEN: u64 = 32;
+/// Shared `sitecustomize.py` hook enabling in-memory `.pyc` imports in parent & spawned workers.
+pub const SITECUSTOMIZE_PY: &str = include_str!("sitecustomize.py");
+/// Minimum payload size worth compressing.
+const MIN_COMPRESS_LEN: usize = 64;
+/// Default zstd compression level (fast build + strong ratio).
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+/// Idempotently write `sitecustomize.py` into `site_dir` (skips write if identical content exists).
+pub fn ensure_sitecustomize(site_dir: &Path) -> Result<PathBuf> {
+    let path = site_dir.join("sitecustomize.py");
+    if let Ok(existing) = fs::read_to_string(&path)
+        && existing == SITECUSTOMIZE_PY
+    {
+        return Ok(path);
+    }
+    fs::create_dir_all(site_dir)?;
+    // Atomic write-then-rename prevents partial reads under concurrent cold launches.
+    let tmp = site_dir.join(format!("sitecustomize.py.tmp-{}", std::process::id()));
+    fs::write(&tmp, SITECUSTOMIZE_PY)?;
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(err.into());
+    }
+    Ok(path)
+}
+
+#[derive(Debug, Error)]
+pub enum ArchiveError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid archive footer (magic mismatch or file too small)")]
+    InvalidFooter,
+    #[error("corrupt archive layout: {0}")]
+    CorruptLayout(String),
+    #[error("unsafe archive entry path: {0}")]
+    UnsafePath(String),
+}
+
+pub type Result<T> = std::result::Result<T, ArchiveError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackMode {
+    Onefile,
+    Onedir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Runtime,
+    Native,
+    Data,
+    Bytecode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    Raw,
+    Zstd,
+    Zlib,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntrypointKind {
+    Asgi,
+    Script,
+    Module,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveEntry {
+    /// Slash-normalized relative path inside its logical root (runtime root, site root, or virtual pyc root).
+    pub path: String,
+    pub kind: EntryKind,
+    pub codec: Codec,
+    /// Offset relative to `archive_start_offset`.
+    pub offset: u64,
+    pub compressed_len: u64,
+    pub uncompressed_len: u64,
+    #[serde(default)]
+    pub executable: bool,
+    /// Relative symlink target (used primarily for Linux python-build-standalone runtimes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_name: Option<String>,
+    #[serde(default)]
+    pub is_package: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_py_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format_version: u32,
+    pub app_name: String,
+    pub mode: PackMode,
+    pub target: String,
+    pub python_version: String,
+    pub python_rel_exe: String,
+    /// Content hash covering only `EntryKind::Runtime` entries.
+    pub runtime_hash: String,
+    /// Content hash covering only `EntryKind::Native` and `EntryKind::Data` entries.
+    pub extract_hash: String,
+    pub entry_kind: EntrypointKind,
+    pub entry: String,
+    #[serde(default = "default_host")]
+    pub default_host: String,
+    #[serde(default = "default_port")]
+    pub default_port: u16,
+    #[serde(default)]
+    pub uvicorn_options: Vec<String>,
+    pub entries: Vec<ArchiveEntry>,
+}
+
+fn default_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_port() -> u16 {
+    8000
+}
+
+#[derive(Debug, Clone)]
+pub struct InputEntry {
+    pub path: String,
+    pub kind: EntryKind,
+    pub codec_hint: Codec,
+    pub source: InputSource,
+    pub executable: bool,
+    pub module_name: Option<String>,
+    pub is_package: bool,
+    pub rel_py_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum InputSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+    Symlink(String),
+}
+
+struct PreparedChunk {
+    entry: ArchiveEntry,
+    bytes: Vec<u8>,
+    sha256: [u8; 32],
+}
+
+/// Write an FOPK archive to `output_path`, optionally prepending a stub executable (`--onefile`).
+pub fn write_archive(
+    output_path: &Path,
+    stub_path: Option<&Path>,
+    mut manifest_template: Manifest,
+    inputs: Vec<InputEntry>,
+    zstd_level: i32,
+) -> Result<Manifest> {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    // Validate all logical paths up front before doing expensive compression work.
+    for input in &inputs {
+        validate_relative_path(&input.path)?;
+    }
+
+    let prepared: Vec<PreparedChunk> = inputs
+        .into_par_iter()
+        .map(|item| prepare_chunk(item, zstd_level))
+        .collect::<Result<Vec<_>>>()?;
+
+    // Compute deterministic hashes separately for runtime and extractable site/data payloads.
+    let mut rt_items: Vec<(&str, &[u8; 32], bool, Option<&str>)> = Vec::new();
+    let mut ext_items: Vec<(&str, &[u8; 32], bool, Option<&str>)> = Vec::new();
+    for ch in &prepared {
+        match ch.entry.kind {
+            EntryKind::Runtime => rt_items.push((
+                &ch.entry.path,
+                &ch.sha256,
+                ch.entry.executable,
+                ch.entry.symlink_target.as_deref(),
+            )),
+            EntryKind::Native | EntryKind::Data => ext_items.push((
+                &ch.entry.path,
+                &ch.sha256,
+                ch.entry.executable,
+                ch.entry.symlink_target.as_deref(),
+            )),
+            EntryKind::Bytecode => {}
+        }
+    }
+    rt_items.sort_unstable_by_key(|t| t.0);
+    ext_items.sort_unstable_by_key(|t| t.0);
+
+    manifest_template.runtime_hash = hash_items(&rt_items);
+    manifest_template.extract_hash = hash_items(&ext_items);
+
+    let mut out = io::BufWriter::with_capacity(1 << 20, File::create(output_path)?);
+    let mut archive_start_offset: u64 = 0;
+    if let Some(stub) = stub_path {
+        let mut stub_file = File::open(stub)?;
+        archive_start_offset = io::copy(&mut stub_file, &mut out)?;
+    }
+
+    let mut rel_offset: u64 = 0;
+    let mut final_entries = Vec::with_capacity(prepared.len());
+    for mut chunk in prepared {
+        chunk.entry.offset = rel_offset;
+        if !chunk.bytes.is_empty() {
+            out.write_all(&chunk.bytes)?;
+            rel_offset += chunk.bytes.len() as u64;
+        }
+        final_entries.push(chunk.entry);
+    }
+
+    manifest_template.entries = final_entries;
+    let manifest_bytes = serde_json::to_vec(&manifest_template)?;
+    let manifest_offset = archive_start_offset + rel_offset;
+    let manifest_len = manifest_bytes.len() as u64;
+    out.write_all(&manifest_bytes)?;
+
+    let mut footer = [0u8; 32];
+    footer[0..8].copy_from_slice(FOOTER_MAGIC);
+    footer[8..16].copy_from_slice(&archive_start_offset.to_le_bytes());
+    footer[16..24].copy_from_slice(&manifest_offset.to_le_bytes());
+    footer[24..32].copy_from_slice(&manifest_len.to_le_bytes());
+    out.write_all(&footer)?;
+    out.flush()?;
+
+    drop(out);
+    if stub_path.is_some() {
+        set_executable_bit(output_path)?;
+    }
+    Ok(manifest_template)
+}
+
+fn prepare_chunk(item: InputEntry, zstd_level: i32) -> Result<PreparedChunk> {
+    if let InputSource::Symlink(target) = item.source {
+        let mut hasher = Sha256::new();
+        hasher.update(b"symlink:");
+        hasher.update(target.as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        return Ok(PreparedChunk {
+            entry: ArchiveEntry {
+                path: item.path,
+                kind: item.kind,
+                codec: Codec::Raw,
+                offset: 0,
+                compressed_len: 0,
+                uncompressed_len: 0,
+                executable: false,
+                symlink_target: Some(target),
+                module_name: item.module_name,
+                is_package: item.is_package,
+                rel_py_path: item.rel_py_path,
+            },
+            bytes: Vec::new(),
+            sha256: digest,
+        });
+    }
+
+    let raw = match item.source {
+        InputSource::File(p) => fs::read(&p)?,
+        InputSource::Bytes(b) => b,
+        InputSource::Symlink(_) => unreachable!(),
+    };
+    let digest: [u8; 32] = Sha256::digest(&raw).into();
+    let uncompressed_len = raw.len() as u64;
+
+    let (codec, bytes) = if raw.len() < MIN_COMPRESS_LEN || item.codec_hint == Codec::Raw {
+        (Codec::Raw, raw)
+    } else {
+        match item.codec_hint {
+            Codec::Zstd => {
+                let comp = zstd::bulk::compress(&raw, zstd_level).map_err(io::Error::other)?;
+                if comp.len() < raw.len() {
+                    (Codec::Zstd, comp)
+                } else {
+                    (Codec::Raw, raw)
+                }
+            }
+            Codec::Zlib => {
+                let mut enc = ZlibEncoder::new(
+                    Vec::with_capacity(raw.len() / 2),
+                    FlateCompression::default(),
+                );
+                enc.write_all(&raw)?;
+                let comp = enc.finish()?;
+                if comp.len() < raw.len() {
+                    (Codec::Zlib, comp)
+                } else {
+                    (Codec::Raw, raw)
+                }
+            }
+            Codec::Raw => (Codec::Raw, raw),
+        }
+    };
+
+    Ok(PreparedChunk {
+        entry: ArchiveEntry {
+            path: item.path,
+            kind: item.kind,
+            codec,
+            offset: 0,
+            compressed_len: bytes.len() as u64,
+            uncompressed_len,
+            executable: item.executable,
+            symlink_target: None,
+            module_name: item.module_name,
+            is_package: item.is_package,
+            rel_py_path: item.rel_py_path,
+        },
+        bytes,
+        sha256: digest,
+    })
+}
+
+fn hash_items(items: &[(&str, &[u8; 32], bool, Option<&str>)]) -> String {
+    let mut hasher = Sha256::new();
+    for (path, digest, exec, sym) in items {
+        hasher.update(path.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(digest);
+        hasher.update([u8::from(*exec)]);
+        if let Some(target) = sym {
+            hasher.update([1u8]);
+            hasher.update(target.as_bytes());
+        } else {
+            hasher.update([0u8]);
+        }
+        hasher.update([0xffu8]);
+    }
+    let full = hasher.finalize();
+    hex::encode(&full[..8])
+}
+
+/// Reader for standalone `.fopk` archives and self-contained `--onefile` executables.
+#[derive(Debug)]
+pub struct ArchiveReader {
+    path: PathBuf,
+    archive_start_offset: u64,
+    pub manifest: Manifest,
+}
+
+impl ArchiveReader {
+    /// Open an FOPK archive if the file ends with a valid footer, otherwise return `Ok(None)`.
+    pub fn try_open(path: &Path) -> Result<Option<Self>> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < FOOTER_LEN {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::End(-(FOOTER_LEN as i64)))?;
+        let mut footer = [0u8; 32];
+        file.read_exact(&mut footer)?;
+        if &footer[0..8] != FOOTER_MAGIC {
+            return Ok(None);
+        }
+        let archive_start_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        let manifest_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+        let manifest_len = u64::from_le_bytes(footer[24..32].try_into().unwrap());
+
+        let footer_start = file_len - FOOTER_LEN;
+        if archive_start_offset > manifest_offset
+            || manifest_offset.saturating_add(manifest_len) != footer_start
+        {
+            return Err(ArchiveError::CorruptLayout(
+                "footer offsets do not match file length".to_string(),
+            ));
+        }
+        file.seek(SeekFrom::Start(manifest_offset))?;
+        let mut buf = vec![0u8; manifest_len as usize];
+        file.read_exact(&mut buf)?;
+        let manifest: Manifest = serde_json::from_slice(&buf)?;
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            archive_start_offset,
+            manifest,
+        }))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::try_open(path)?.ok_or(ArchiveError::InvalidFooter)
+    }
+
+    pub fn archive_start_offset(&self) -> u64 {
+        self.archive_start_offset
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Read and decompress a single entry from the archive.
+    pub fn read_entry(&self, entry: &ArchiveEntry) -> Result<Vec<u8>> {
+        let mut file = File::open(&self.path)?;
+        self.read_entry_with_file(&mut file, entry)
+    }
+
+    /// Read and decompress a single entry using a caller-owned file handle (avoids repeated opens).
+    pub fn read_entry_with_file(&self, file: &mut File, entry: &ArchiveEntry) -> Result<Vec<u8>> {
+        let abs_offset = self
+            .archive_start_offset
+            .checked_add(entry.offset)
+            .ok_or_else(|| ArchiveError::CorruptLayout("entry offset overflow".into()))?;
+        file.seek(SeekFrom::Start(abs_offset))?;
+        let mut comp = vec![0u8; entry.compressed_len as usize];
+        file.read_exact(&mut comp)?;
+        decompress_entry(entry, &comp)
+    }
+
+    /// Extract all entries matching `predicate` into `dest_dir` using parallel decompression
+    /// and an atomic `.tmp-<pid>` swap guarded by a `.ready` marker file.
+    ///
+    /// Returns `true` if extracted freshly, `false` if already present and ready in cache.
+    pub fn extract_matching_cached<F>(&self, dest_dir: &Path, predicate: F) -> Result<bool>
+    where
+        F: Fn(&ArchiveEntry) -> bool + Sync,
+    {
+        let marker = dest_dir.join(".ready");
+        if marker.is_file() {
+            return Ok(false);
+        }
+
+        let entries: Vec<&ArchiveEntry> = self
+            .manifest
+            .entries
+            .iter()
+            .filter(|e| predicate(e))
+            .collect();
+        if entries.is_empty() {
+            fs::create_dir_all(dest_dir)?;
+            fs::write(&marker, b"ok")?;
+            return Ok(true);
+        }
+
+        let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let dir_name = dest_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("extract");
+        let tmp_dir = parent.join(format!("{dir_name}.tmp-{}", std::process::id()));
+        if tmp_dir.exists() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
+        fs::create_dir_all(&tmp_dir)?;
+
+        let result = (|| -> Result<()> {
+            // Ensure parent directories exist cleanly first, then extract regular files in parallel.
+            let (symlinks, files): (Vec<&ArchiveEntry>, Vec<&ArchiveEntry>) = entries
+                .into_iter()
+                .partition(|e| e.symlink_target.is_some());
+
+            for entry in &files {
+                let target = safe_join(&tmp_dir, &entry.path)?;
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(p)?;
+                }
+            }
+            for entry in &symlinks {
+                let target = safe_join(&tmp_dir, &entry.path)?;
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(p)?;
+                }
+            }
+
+            // Use thread-local read handles or positional reads (open per worker chunk batch cleanly).
+            let archive_path = &self.path;
+            let base_offset = self.archive_start_offset;
+            files.par_iter().try_for_each(|entry| -> Result<()> {
+                let mut f = File::open(archive_path)?;
+                let abs_offset = base_offset
+                    .checked_add(entry.offset)
+                    .ok_or_else(|| ArchiveError::CorruptLayout("entry offset overflow".into()))?;
+                f.seek(SeekFrom::Start(abs_offset))?;
+                let mut comp = vec![0u8; entry.compressed_len as usize];
+                f.read_exact(&mut comp)?;
+                let raw = decompress_entry(entry, &comp)?;
+                let out_path = safe_join(&tmp_dir, &entry.path)?;
+                fs::write(&out_path, &raw)?;
+                if entry.executable {
+                    set_executable_bit(&out_path)?;
+                }
+                Ok(())
+            })?;
+
+            for entry in symlinks {
+                let link_path = safe_join(&tmp_dir, &entry.path)?;
+                let target = entry.symlink_target.as_deref().unwrap_or("");
+                create_symlink(&link_path, target)?;
+            }
+
+            fs::write(tmp_dir.join(".ready"), b"ok")?;
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+
+        // Retry briefly on Windows where antivirus/indexers may transiently hold newly extracted DLLs/EXEs.
+        let mut rename_err = None;
+        for attempt in 0..15u64 {
+            match fs::rename(&tmp_dir, dest_dir) {
+                Ok(()) => {
+                    rename_err = None;
+                    break;
+                }
+                Err(err) => {
+                    if marker.is_file() {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        return Ok(false);
+                    }
+                    let raw = err.raw_os_error();
+                    let transient = err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(raw, Some(5 | 32));
+                    if transient && attempt < 14 {
+                        std::thread::sleep(std::time::Duration::from_millis(25 + attempt * 15));
+                        rename_err = Some(err);
+                        continue;
+                    }
+                    rename_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = rename_err {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            if marker.is_file() {
+                return Ok(false);
+            }
+            return Err(err.into());
+        }
+        Ok(true)
+    }
+}
+
+fn decompress_entry(entry: &ArchiveEntry, comp: &[u8]) -> Result<Vec<u8>> {
+    match entry.codec {
+        Codec::Raw => Ok(comp.to_vec()),
+        Codec::Zstd => {
+            let capacity = usize::try_from(entry.uncompressed_len).map_err(|_| {
+                ArchiveError::CorruptLayout("entry size exceeds address space".into())
+            })?;
+            let decoded = zstd::bulk::decompress(comp, capacity.max(1)).map_err(|e| {
+                ArchiveError::CorruptLayout(format!("zstd error on {}: {e}", entry.path))
+            })?;
+            Ok(decoded)
+        }
+        Codec::Zlib => {
+            use flate2::read::ZlibDecoder;
+            let mut dec = ZlibDecoder::new(comp);
+            let mut out = Vec::with_capacity(entry.uncompressed_len as usize);
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        }
+    }
+}
+
+/// Reject absolute paths, drive prefixes, and parent-dir (`..`) escapes.
+pub fn validate_relative_path(rel: &str) -> Result<()> {
+    if rel.is_empty() || rel.contains('\\') || rel.starts_with('/') {
+        return Err(ArchiveError::UnsafePath(rel.to_string()));
+    }
+    let path = Path::new(rel);
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return Err(ArchiveError::UnsafePath(rel.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
+    validate_relative_path(rel)?;
+    let mut out = root.to_path_buf();
+    for part in rel.split('/') {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+pub fn set_executable_bit(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path)?.permissions();
+    let mode = perms.mode();
+    perms.set_mode(mode | 0o111);
+    fs::set_permissions(path, perms)
+}
+
+#[cfg(not(unix))]
+pub fn set_executable_bit(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_symlink(link_path: &Path, target: &str) -> io::Result<()> {
+    if link_path.exists() || link_path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(link_path);
+    }
+    std::os::unix::fs::symlink(target, link_path)
+}
+
+#[cfg(not(unix))]
+fn create_symlink(link_path: &Path, target: &str) -> io::Result<()> {
+    // Windows runtimes in python-build-standalone do not rely on POSIX symlinks; fall back cleanly.
+    let target_path = link_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(target);
+    if target_path.is_file() {
+        fs::copy(&target_path, link_path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_with_stub_and_cache() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-arch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let stub = tmp.join("stub.bin");
+        fs::write(&stub, b"FAKE-STUB-HEADER").unwrap();
+
+        let out = tmp.join("bundle.bin");
+        let manifest = Manifest {
+            format_version: 1,
+            app_name: "demo".into(),
+            mode: PackMode::Onefile,
+            target: "x86_64-pc-windows-msvc".into(),
+            python_version: "3.12.16".into(),
+            python_rel_exe: "python.exe".into(),
+            runtime_hash: String::new(),
+            extract_hash: String::new(),
+            entry_kind: EntrypointKind::Asgi,
+            entry: "app:app".into(),
+            default_host: "127.0.0.1".into(),
+            default_port: 8000,
+            uvicorn_options: vec![],
+            entries: vec![],
+        };
+
+        let inputs = vec![
+            InputEntry {
+                path: "hello.txt".into(),
+                kind: EntryKind::Data,
+                codec_hint: Codec::Zstd,
+                source: InputSource::Bytes(b"hello fast-onepack! ".repeat(100)),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            },
+            InputEntry {
+                path: "mod.pyc".into(),
+                kind: EntryKind::Bytecode,
+                codec_hint: Codec::Zlib,
+                source: InputSource::Bytes(b"0123456789abcdefPYC-DATA".repeat(20)),
+                executable: false,
+                module_name: Some("mod".into()),
+                is_package: false,
+                rel_py_path: Some("mod.py".into()),
+            },
+        ];
+
+        let written = write_archive(&out, Some(&stub), manifest, inputs, 3).unwrap();
+        assert!(!written.extract_hash.is_empty());
+
+        let reader = ArchiveReader::open(&out).unwrap();
+        assert_eq!(
+            reader.archive_start_offset(),
+            b"FAKE-STUB-HEADER".len() as u64
+        );
+        assert_eq!(reader.manifest.entries.len(), 2);
+
+        let pyc = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Bytecode)
+            .unwrap();
+        assert_eq!(
+            reader.read_entry(pyc).unwrap(),
+            b"0123456789abcdefPYC-DATA".repeat(20)
+        );
+
+        let extract_dir = tmp.join("cache");
+        assert!(
+            reader
+                .extract_matching_cached(&extract_dir, |e| e.kind == EntryKind::Data)
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .extract_matching_cached(&extract_dir, |e| e.kind == EntryKind::Data)
+                .unwrap()
+        );
+        assert_eq!(
+            fs::read(extract_dir.join("hello.txt")).unwrap(),
+            b"hello fast-onepack! ".repeat(100)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_path_traversal() {
+        assert!(validate_relative_path("../evil").is_err());
+        assert!(validate_relative_path("/etc/passwd").is_err());
+        assert!(validate_relative_path("a\\b").is_err());
+        assert!(validate_relative_path("Lib/site-packages/ok.py").is_ok());
+    }
+}

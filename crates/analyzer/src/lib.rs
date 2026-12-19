@@ -1,0 +1,667 @@
+pub mod imports;
+pub mod native;
+pub mod rules;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
+use thiserror::Error;
+use walkdir::WalkDir;
+
+use crate::imports::{parse_imports, resolve_import_targets};
+use crate::native::list_dynamic_deps;
+use crate::rules::{RuleError, load_builtin_rules, load_rule_file};
+
+#[derive(Debug, Error)]
+pub enum AnalyzerError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("rule error: {0}")]
+    Rule(#[from] RuleError),
+    #[error("site-packages directory not found in venv: {0}")]
+    SitePackagesNotFound(String),
+    #[error("entry file not found: {0}")]
+    EntryNotFound(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AnalyzeRequest {
+    pub entry_file: PathBuf,
+    pub entry_module: String,
+    pub venv_dir: Option<PathBuf>,
+    pub extra_site_dirs: Vec<PathBuf>,
+    pub extra_src_dirs: Vec<PathBuf>,
+    pub hidden_imports: Vec<String>,
+    pub exclude_modules: Vec<String>,
+    pub include_packages: Vec<String>,
+    pub rule_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PythonModuleFile {
+    pub module_name: String,
+    pub is_package: bool,
+    pub source_path: PathBuf,
+    /// Slash-normalized relative `.py` path (e.g. `fastapi/applications.py`).
+    pub rel_py_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SiteAssetFile {
+    pub source_path: PathBuf,
+    /// Slash-normalized relative path inside `site/` (e.g. `pydantic_core/_pydantic_core.cp312-win_amd64.pyd`).
+    pub rel_path: String,
+    pub is_native: bool,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnalysisResult {
+    pub modules: Vec<PythonModuleFile>,
+    pub assets: Vec<SiteAssetFile>,
+    pub site_dirs: Vec<PathBuf>,
+    pub triggered_rules: Vec<String>,
+    pub visited_top_levels: Vec<String>,
+    pub unresolved_native_deps: Vec<(String, String)>,
+}
+
+const DEFAULT_EXCLUDES: &[&str] = &[
+    "pip",
+    "setuptools",
+    "wheel",
+    "pkg_resources",
+    "pytest",
+    "_pytest",
+    "mypy",
+    "ruff",
+    "pyinstaller",
+    "PyInstaller",
+    "maturin",
+    "virtualenv",
+    "uv",
+];
+
+/// Locate `site-packages` inside a Windows or Linux virtual environment directory.
+pub fn find_site_packages(venv_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let win_sp = venv_dir.join("Lib").join("site-packages");
+    if win_sp.is_dir() {
+        found.push(win_sp);
+    }
+    let lib_dir = venv_dir.join("lib");
+    if lib_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&lib_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && entry.file_name().to_string_lossy().starts_with("python") {
+                let sp = p.join("site-packages");
+                if sp.is_dir() {
+                    found.push(sp);
+                }
+            }
+        }
+    }
+    // Also handle passing site-packages itself.
+    if found.is_empty()
+        && venv_dir.file_name().is_some_and(|n| n == "site-packages")
+        && venv_dir.is_dir()
+    {
+        found.push(venv_dir.to_path_buf());
+    }
+    found
+}
+
+/// Analyze user entrypoint, virtual environment `site-packages`, declarative rules, and native deps.
+pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerError> {
+    if !req.entry_file.is_file() {
+        return Err(AnalyzerError::EntryNotFound(
+            req.entry_file.display().to_string(),
+        ));
+    }
+
+    let mut site_dirs = Vec::new();
+    if let Some(venv) = &req.venv_dir {
+        let found = find_site_packages(venv);
+        if found.is_empty() {
+            return Err(AnalyzerError::SitePackagesNotFound(
+                venv.display().to_string(),
+            ));
+        }
+        site_dirs.extend(found);
+    }
+    for d in &req.extra_site_dirs {
+        if d.is_dir() {
+            site_dirs.push(d.clone());
+        }
+    }
+
+    let mut rules = load_builtin_rules()?;
+    for rule_path in &req.rule_files {
+        rules.push(load_rule_file(rule_path)?);
+    }
+
+    let mut excludes: BTreeSet<String> =
+        DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect();
+    for ex in &req.exclude_modules {
+        excludes.insert(ex.clone());
+    }
+
+    // Index search roots: entry dir + extra_src_dirs first (user code wins), then site_dirs.
+    let mut search_roots = Vec::new();
+    if let Some(parent) = req.entry_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        search_roots.push((parent.to_path_buf(), true));
+    }
+    for src in &req.extra_src_dirs {
+        if src.is_dir() {
+            search_roots.push((src.clone(), true));
+        }
+    }
+    for sp in &site_dirs {
+        search_roots.push((sp.clone(), false));
+    }
+
+    let index = index_python_modules(&search_roots, &excludes);
+    let mut modules_map: BTreeMap<String, PythonModuleFile> = BTreeMap::new();
+    let mut assets_map: BTreeMap<String, SiteAssetFile> = BTreeMap::new();
+    let mut dist_info_prefixes: BTreeSet<String> = BTreeSet::new();
+    let mut triggered_rules = BTreeSet::new();
+    let mut forced_packages: BTreeSet<String> = req.include_packages.iter().cloned().collect();
+    let mut seen_imports: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    // Always include entry module file directly.
+    let entry_rel = if req.entry_module.is_empty() {
+        req.entry_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("app.py")
+            .to_string()
+    } else {
+        format!("{}.py", req.entry_module.replace('.', "/"))
+    };
+    let entry_mod_name = req.entry_module.clone();
+    modules_map.insert(
+        entry_mod_name.clone(),
+        PythonModuleFile {
+            module_name: entry_mod_name.clone(),
+            is_package: false,
+            source_path: req.entry_file.clone(),
+            rel_py_path: entry_rel,
+        },
+    );
+    queue.push_back(entry_mod_name);
+
+    // Seed explicit hidden imports.
+    for h in &req.hidden_imports {
+        enqueue_module(h, &mut seen_imports, &mut queue);
+    }
+
+    // Also include sibling .py files in user entry directory if it's a normal project dir (shallow).
+    if let Some(entry_parent) = req.entry_file.parent() {
+        for (mod_name, entry) in &index.modules {
+            if entry.is_user_code && entry.source_path.starts_with(entry_parent) {
+                enqueue_module(mod_name, &mut seen_imports, &mut queue);
+            }
+        }
+    }
+
+    // Parallel cache of parsed imports per source file so we only read/parse each file once.
+    let mut parsed_cache: HashMap<PathBuf, Vec<crate::imports::ImportStatement>> = HashMap::new();
+
+    let mut visited_top_levels: BTreeSet<String> = BTreeSet::new();
+    let mut collected_packages: BTreeSet<String> = BTreeSet::new();
+
+    // Worklist loop: discover imports + fire declarative rules + collect whole packages.
+    loop {
+        // 1. Collect newly requested whole packages and their non-Python assets.
+        let pending_pkgs: Vec<String> = forced_packages
+            .difference(&collected_packages)
+            .cloned()
+            .collect();
+        for pkg in pending_pkgs {
+            collected_packages.insert(pkg.clone());
+            dist_info_prefixes.insert(normalize_dist_name(&pkg));
+            collect_whole_package(
+                &pkg,
+                &site_dirs,
+                &index,
+                &mut modules_map,
+                &mut assets_map,
+                &mut seen_imports,
+                &mut queue,
+            );
+        }
+
+        // 2. Drain a batch of queued module names and parse their imports in parallel.
+        let mut batch_files: Vec<(String, bool, PathBuf)> = Vec::new();
+        while let Some(mod_name) = queue.pop_front() {
+            if is_excluded(&mod_name, &excludes) {
+                continue;
+            }
+            let top = mod_name.split('.').next().unwrap_or(&mod_name).to_string();
+            visited_top_levels.insert(top.clone());
+
+            // Also ensure parent packages are queued so `__init__.py` is always present.
+            let parts: Vec<&str> = mod_name.split('.').collect();
+            for depth in 1..parts.len() {
+                let parent = parts[..depth].join(".");
+                if !modules_map.contains_key(&parent) && index.modules.contains_key(&parent) {
+                    enqueue_module(&parent, &mut seen_imports, &mut queue);
+                }
+            }
+
+            if let Some(existing) = modules_map.get(&mod_name) {
+                if !parsed_cache.contains_key(&existing.source_path) {
+                    batch_files.push((
+                        existing.module_name.clone(),
+                        existing.is_package,
+                        existing.source_path.clone(),
+                    ));
+                }
+                continue;
+            }
+
+            if let Some(info) = index.modules.get(&mod_name) {
+                let mf = PythonModuleFile {
+                    module_name: mod_name.clone(),
+                    is_package: info.is_package,
+                    source_path: info.source_path.clone(),
+                    rel_py_path: info.rel_py_path.clone(),
+                };
+                modules_map.insert(mod_name.clone(), mf);
+                dist_info_prefixes.insert(normalize_dist_name(&top));
+                if !parsed_cache.contains_key(&info.source_path) {
+                    batch_files.push((mod_name, info.is_package, info.source_path.clone()));
+                }
+            }
+        }
+
+        if !batch_files.is_empty() {
+            let parsed_batch: Vec<(String, bool, PathBuf, Vec<crate::imports::ImportStatement>)> =
+                batch_files
+                    .into_par_iter()
+                    .map(|(m, is_pkg, path)| {
+                        let stmts = fs::read_to_string(&path)
+                            .map(|src| parse_imports(&src))
+                            .unwrap_or_default();
+                        (m, is_pkg, path, stmts)
+                    })
+                    .collect();
+
+            for (mod_name, is_pkg, path, stmts) in parsed_batch {
+                for stmt in &stmts {
+                    for target in resolve_import_targets(stmt, &mod_name, is_pkg) {
+                        if let Some(top) = target.split('.').next() {
+                            visited_top_levels.insert(top.to_string());
+                        }
+                        if index.modules.contains_key(&target) {
+                            enqueue_module(&target, &mut seen_imports, &mut queue);
+                        } else if let Some((top, _)) = target.split_once('.')
+                            && index.modules.contains_key(top)
+                        {
+                            enqueue_module(top, &mut seen_imports, &mut queue);
+                        }
+                    }
+                }
+                parsed_cache.insert(path, stmts);
+            }
+        }
+
+        // 3. Fire any declarative rules triggered by discovered top-level packages.
+        let mut added_new = false;
+        for rule in &rules {
+            if triggered_rules.contains(&rule.name) {
+                continue;
+            }
+            if rule.triggers.iter().any(|t| visited_top_levels.contains(t)) {
+                triggered_rules.insert(rule.name.clone());
+                for pkg in &rule.include_packages {
+                    if forced_packages.insert(pkg.clone()) {
+                        added_new = true;
+                    }
+                }
+                for h in &rule.hidden_imports {
+                    if enqueue_module(h, &mut seen_imports, &mut queue) {
+                        added_new = true;
+                    }
+                }
+                for di in &rule.include_dist_info {
+                    dist_info_prefixes.insert(normalize_dist_name(di));
+                }
+                for ex in &rule.exclude_modules {
+                    excludes.insert(ex.clone());
+                }
+            }
+        }
+
+        if queue.is_empty()
+            && forced_packages
+                .difference(&collected_packages)
+                .next()
+                .is_none()
+            && !added_new
+        {
+            break;
+        }
+    }
+
+    // 4. Also grab any native extensions directly at top-level of site-packages whose module name was imported.
+    for sp in &site_dirs {
+        if let Ok(entries) = fs::read_dir(sp) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if !is_native_ext(&fname) {
+                    continue;
+                }
+                let stem = fname.split('.').next().unwrap_or(&fname);
+                if visited_top_levels.contains(stem) {
+                    assets_map
+                        .entry(fname.clone())
+                        .or_insert_with(|| SiteAssetFile {
+                            source_path: path.clone(),
+                            rel_path: fname.clone(),
+                            is_native: true,
+                            executable: is_exec_asset(&fname),
+                        });
+                }
+            }
+        }
+    }
+
+    // 5. Collect matching `*.dist-info` metadata directories (needed for importlib.metadata.version()).
+    collect_dist_info(&site_dirs, &dist_info_prefixes, &mut assets_map);
+
+    // 6. Scan native binaries with goblin in parallel for non-system library deps.
+    let native_files: Vec<SiteAssetFile> = assets_map
+        .values()
+        .filter(|a| a.is_native)
+        .cloned()
+        .collect();
+    let known_native_names: BTreeSet<String> = assets_map
+        .keys()
+        .filter_map(|k| k.rsplit('/').next().map(|n| n.to_ascii_lowercase()))
+        .collect();
+    let dep_scan: Vec<(String, Vec<String>)> = native_files
+        .par_iter()
+        .map(|a| (a.rel_path.clone(), list_dynamic_deps(&a.source_path)))
+        .collect();
+
+    let mut unresolved_native_deps = Vec::new();
+    for (owner, deps) in dep_scan {
+        for dep in deps {
+            let dep_lower = dep.to_ascii_lowercase();
+            if !known_native_names.contains(&dep_lower) {
+                unresolved_native_deps.push((owner.clone(), dep));
+            }
+        }
+    }
+    unresolved_native_deps.sort();
+    unresolved_native_deps.dedup();
+
+    Ok(AnalysisResult {
+        modules: modules_map.into_values().collect(),
+        assets: assets_map.into_values().collect(),
+        site_dirs,
+        triggered_rules: triggered_rules.into_iter().collect(),
+        visited_top_levels: visited_top_levels.into_iter().collect(),
+        unresolved_native_deps,
+    })
+}
+
+struct IndexedModule {
+    source_path: PathBuf,
+    is_package: bool,
+    rel_py_path: String,
+    is_user_code: bool,
+}
+
+struct ModuleIndex {
+    modules: HashMap<String, IndexedModule>,
+}
+
+fn index_python_modules(roots: &[(PathBuf, bool)], excludes: &BTreeSet<String>) -> ModuleIndex {
+    let mut modules = HashMap::new();
+    for (root, is_user) in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let max_depth = if *is_user { 8 } else { 16 };
+        for entry in WalkDir::new(root)
+            .max_depth(max_depth)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                if name == "__pycache__"
+                    || name.ends_with(".dist-info")
+                    || name.ends_with(".egg-info")
+                {
+                    return false;
+                }
+                if e.depth() == 1 && !*is_user && excludes.contains(name.as_ref()) {
+                    return false;
+                }
+                if *is_user
+                    && (name == ".venv"
+                        || name == "target"
+                        || name == "dist"
+                        || name == "build"
+                        || name == ".git")
+                {
+                    return false;
+                }
+                true
+            })
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("py") {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            let (mod_name, is_pkg) = path_to_module_name(&rel_slash);
+            if mod_name.is_empty() || is_excluded(&mod_name, excludes) {
+                continue;
+            }
+            modules.entry(mod_name).or_insert(IndexedModule {
+                source_path: path.to_path_buf(),
+                is_package: is_pkg,
+                rel_py_path: rel_slash,
+                is_user_code: *is_user,
+            });
+        }
+    }
+    ModuleIndex { modules }
+}
+
+fn path_to_module_name(rel_slash: &str) -> (String, bool) {
+    let without_ext = match rel_slash.strip_suffix(".py") {
+        Some(s) => s,
+        None => return (String::new(), false),
+    };
+    if let Some(pkg) = without_ext.strip_suffix("/__init__") {
+        (pkg.replace('/', "."), true)
+    } else if without_ext == "__init__" {
+        (String::new(), false)
+    } else {
+        (without_ext.replace('/', "."), false)
+    }
+}
+
+fn collect_whole_package(
+    pkg: &str,
+    site_dirs: &[PathBuf],
+    index: &ModuleIndex,
+    modules_map: &mut BTreeMap<String, PythonModuleFile>,
+    assets_map: &mut BTreeMap<String, SiteAssetFile>,
+    seen_imports: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    let prefix = format!("{pkg}.");
+    for (mod_name, info) in &index.modules {
+        if mod_name == pkg || mod_name.starts_with(&prefix) {
+            modules_map
+                .entry(mod_name.clone())
+                .or_insert_with(|| PythonModuleFile {
+                    module_name: mod_name.clone(),
+                    is_package: info.is_package,
+                    source_path: info.source_path.clone(),
+                    rel_py_path: info.rel_py_path.clone(),
+                });
+            enqueue_module(mod_name, seen_imports, queue);
+        }
+    }
+
+    for sp in site_dirs {
+        let pkg_dir = sp.join(pkg.replace('.', "/"));
+        if pkg_dir.is_dir() {
+            for entry in WalkDir::new(&pkg_dir)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(sp) else {
+                    continue;
+                };
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                if rel_slash.contains("/__pycache__/")
+                    || rel_slash.ends_with(".py")
+                    || rel_slash.ends_with(".pyc")
+                    || rel_slash.ends_with(".pyo")
+                    || rel_slash.ends_with(".pyi")
+                {
+                    continue;
+                }
+                let is_native = is_native_ext(&rel_slash);
+                assets_map
+                    .entry(rel_slash.clone())
+                    .or_insert_with(|| SiteAssetFile {
+                        source_path: path.to_path_buf(),
+                        executable: is_exec_asset(&rel_slash),
+                        rel_path: rel_slash,
+                        is_native,
+                    });
+            }
+        } else if let Ok(entries) = fs::read_dir(sp) {
+            // Single-file package or top-level native extension matching `pkg`.
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if is_native_ext(&fname) && fname.split('.').next() == Some(pkg) {
+                    assets_map
+                        .entry(fname.clone())
+                        .or_insert_with(|| SiteAssetFile {
+                            source_path: path,
+                            rel_path: fname.clone(),
+                            is_native: true,
+                            executable: is_exec_asset(&fname),
+                        });
+                }
+            }
+        }
+    }
+}
+
+fn collect_dist_info(
+    site_dirs: &[PathBuf],
+    dist_prefixes: &BTreeSet<String>,
+    assets_map: &mut BTreeMap<String, SiteAssetFile>,
+) {
+    let keep_files = [
+        "METADATA",
+        "entry_points.txt",
+        "top_level.txt",
+        "INSTALLER",
+        "RECORD",
+    ];
+    for sp in site_dirs {
+        let Ok(entries) = fs::read_dir(sp) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(base) = dir_name.strip_suffix(".dist-info") else {
+                continue;
+            };
+            let dist_name = base.split('-').next().unwrap_or(base);
+            if !dist_prefixes.contains(&normalize_dist_name(dist_name)) {
+                continue;
+            }
+            for keep in keep_files {
+                let candidate = path.join(keep);
+                if candidate.is_file() {
+                    let rel = format!("{dir_name}/{keep}");
+                    assets_map
+                        .entry(rel.clone())
+                        .or_insert_with(|| SiteAssetFile {
+                            source_path: candidate,
+                            rel_path: rel,
+                            is_native: false,
+                            executable: false,
+                        });
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_module(
+    mod_name: &str,
+    seen: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) -> bool {
+    if seen.insert(mod_name.to_string()) {
+        queue.push_back(mod_name.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+fn is_excluded(mod_name: &str, excludes: &BTreeSet<String>) -> bool {
+    let top = mod_name.split('.').next().unwrap_or(mod_name);
+    excludes.contains(mod_name) || excludes.contains(top)
+}
+
+fn normalize_dist_name(name: &str) -> String {
+    name.to_ascii_lowercase().replace(['-', '.'], "_")
+}
+
+fn is_native_ext(rel_or_name: &str) -> bool {
+    let lower = rel_or_name.to_ascii_lowercase();
+    lower.ends_with(".pyd")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".so")
+        || lower.contains(".so.")
+        || lower.ends_with(".dylib")
+}
+
+fn is_exec_asset(rel_or_name: &str) -> bool {
+    is_native_ext(rel_or_name) || rel_or_name.to_ascii_lowercase().ends_with(".exe")
+}

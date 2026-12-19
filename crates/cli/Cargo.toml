@@ -1,0 +1,20 @@
+[package]
+name = "fast-onepack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/Ngone6325/fast-onepack"
+description = "Fast Rust-powered packager for Python (FastAPI + Pydantic) with auto python-build-standalone"
+
+[[bin]]
+name = "fast-onepack"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+fast-onepack-analyzer = { workspace = true }
+fast-onepack-archive = { workspace = true }
+fast-onepack-runtime = { workspace = true }
+serde_json = { workspace = true }
+walkdir = { workspace = true }

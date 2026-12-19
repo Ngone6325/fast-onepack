@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/archive",
+    "crates/runtime",
+    "crates/analyzer",
+    "crates/stub",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Ngone6325/fast-onepack"
+
+[workspace.dependencies]
+fast-onepack-archive = { path = "crates/archive" }
+fast-onepack-runtime = { path = "crates/runtime" }
+fast-onepack-analyzer = { path = "crates/analyzer" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+flate2 = "1"
+goblin = "0.9"
+hex = "0.4"
+libloading = "0.8"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+toml = "0.8"
+ureq = { version = "2", features = ["json", "tls"] }
+walkdir = "2"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

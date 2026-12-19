@@ -1,0 +1,24 @@
+name = "pydantic"
+triggers = ["pydantic", "fastapi"]
+# Pydantic v2 relies on `_dynamic_imports` + `__getattr__`, so collect both packages whole.
+include_packages = [
+    "pydantic",
+    "pydantic_core",
+    "annotated_types",
+    "typing_extensions",
+    "typing_inspection",
+]
+hidden_imports = [
+    "pydantic._internal",
+    "pydantic_core._pydantic_core",
+    "email.mime",
+    "email.parser",
+]
+include_dist_info = [
+    "pydantic",
+    "pydantic_core",
+    "annotated_types",
+    "typing_extensions",
+    "typing_inspection",
+    "pydantic_settings",
+]

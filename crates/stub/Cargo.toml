@@ -1,0 +1,17 @@
+[package]
+name = "fast-onepack-stub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/Ngone6325/fast-onepack"
+description = "Embedded-CPython Rust bootloader for fast-onepack bundles (zero python.exe, zero python3XX.zip)"
+
+[[bin]]
+name = "fast-onepack-stub"
+path = "src/main.rs"
+
+[dependencies]
+dirs = { workspace = true }
+fast-onepack-archive = { workspace = true }
+libloading = { workspace = true }
+serde_json = { workspace = true }

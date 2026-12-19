@@ -1,0 +1,17 @@
+[package]
+name = "fast-onepack-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FOPK indexed archive format with parallel zstd/zlib compression and content-addressed extraction"
+
+[dependencies]
+flate2 = { workspace = true }
+hex = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zstd = { workspace = true }

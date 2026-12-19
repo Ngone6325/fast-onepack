@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: End-to-end FastAPI + Pydantic smoke test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python fastapi uvicorn pydantic
+          ./target/release/fast-onepack build examples/fastapi_demo/app.py \
+            --entry app:app --venv .venv --mode onefile --name demo-api --port 18081
+          ./dist/demo-api --port 18081 --workers 2 &
+          PID=$!
+          sleep 4
+          curl -sf http://127.0.0.1:18081/health
+          curl -sf -X POST http://127.0.0.1:18081/items \
+            -H "Content-Type: application/json" \
+            -d '{"name":"widget","price":9.9,"tags":["rust","fastapi"]}'
+          kill $PID
+          wait $PID || true
+
+      - name: End-to-end FastAPI + Pydantic smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv\Scripts\python.exe fastapi uvicorn pydantic
+          .\target\release\fast-onepack.exe build examples/fastapi_demo/app.py `
+            --entry app:app --venv .venv --mode onefile --name demo-api --port 18081
+          $proc = Start-Process -FilePath .\dist\demo-api.exe -ArgumentList "--port","18081","--workers","2" -PassThru
+          try {
+            Start-Sleep -Seconds 4
+            Invoke-RestMethod -Uri http://127.0.0.1:18081/health
+            Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18081/items `
+              -ContentType "application/json" `
+              -Body '{"name":"widget","price":9.9,"tags":["rust","fastapi"]}'
+          } finally {
+            taskkill /T /F /PID $proc.Id 2>$null | Out-Null
+          }

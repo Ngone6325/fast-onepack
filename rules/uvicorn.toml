@@ -1,0 +1,20 @@
+name = "uvicorn"
+triggers = ["uvicorn", "fastapi", "starlette"]
+# Uvicorn dynamically imports loops, protocols, lifespans, and logging via importlib strings.
+include_packages = ["uvicorn", "click", "h11"]
+hidden_imports = [
+    "uvicorn.logging",
+    "uvicorn.loops",
+    "uvicorn.loops.auto",
+    "uvicorn.loops.asyncio",
+    "uvicorn.protocols",
+    "uvicorn.protocols.http",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.http.h11_impl",
+    "uvicorn.protocols.websockets",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.lifespan",
+    "uvicorn.lifespan.on",
+    "uvicorn.lifespan.off",
+]
+include_dist_info = ["uvicorn", "click", "h11", "colorama"]

@@ -1,0 +1,10 @@
+/target/
+/dist/
+/build/
+/.venv/
+__pycache__/
+*.py[cod]
+*.exe
+*.fopk
+.DS_Store
+Thumbs.db

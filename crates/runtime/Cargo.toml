@@ -1,0 +1,20 @@
+[package]
+name = "fast-onepack-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/Ngone6325/fast-onepack"
+description = "Auto-downloader, verifier, cache manager, and trimmer for astral-sh/python-build-standalone"
+
+[dependencies]
+dirs = { workspace = true }
+fast-onepack-archive = { workspace = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+ureq = { workspace = true }
+walkdir = { workspace = true }
