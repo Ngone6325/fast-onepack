@@ -1,0 +1,4 @@
+name = "pyside6"
+triggers = ["PySide6", "shiboken6"]
+include_packages = ["PySide6", "shiboken6"]
+include_dist_info = ["PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6"]

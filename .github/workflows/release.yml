@@ -57,6 +57,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path pkg, dist | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\fast-onepack.exe" pkg\
           Copy-Item "target\${{ matrix.target }}\release\fast-onepack-stub.exe" pkg\
+          Copy-Item "target\${{ matrix.target }}\release\fast-onepack-stubw.exe" pkg\
           Copy-Item LICENSE, README.md, README_CN.md pkg\
           Compress-Archive -Path pkg\* -DestinationPath "dist\fast-onepack-${{ matrix.target }}.zip" -Force
       - uses: actions/upload-artifact@v4

@@ -1,0 +1,4 @@
+name = "customtkinter"
+triggers = ["customtkinter"]
+include_packages = ["customtkinter", "darkdetect"]
+include_dist_info = ["customtkinter", "darkdetect"]

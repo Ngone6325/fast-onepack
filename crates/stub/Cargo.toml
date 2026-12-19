@@ -4,11 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/Ngone6325/fast-onepack"
-description = "Embedded-CPython Rust bootloader for fast-onepack bundles (zero python.exe, zero python3XX.zip)"
+description = "Embedded-CPython Rust bootloader for fast-onepack bundles (console & Windows GUI subsystem)"
+
+[lib]
+name = "fast_onepack_stub"
+path = "src/lib.rs"
 
 [[bin]]
 name = "fast-onepack-stub"
 path = "src/main.rs"
+
+[[bin]]
+name = "fast-onepack-stubw"
+path = "src/bin/stubw.rs"
 
 [dependencies]
 dirs = { workspace = true }

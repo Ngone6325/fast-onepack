@@ -12,6 +12,7 @@ jobs:
   rust:
     name: Rust (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +35,7 @@ jobs:
   smoke:
     name: Smoke Python ${{ matrix.python-version }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -58,25 +60,31 @@ jobs:
             --entry app:app --venv .venv-ci --mode onefile --name demo-api --port 18081
           ./dist/demo-api --port 18081 --workers 2 &
           PID=$!
+          trap 'pkill -P "$PID" 2>/dev/null || true; kill "$PID" 2>/dev/null || true' EXIT
+          READY=0
           for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:18081/health; then
+            if curl -sf --max-time 5 http://127.0.0.1:18081/health; then
+              READY=1
               break
             fi
             sleep 0.25
           done
+          test "$READY" = "1"
           echo ""
-          curl -sf http://127.0.0.1:18081/health
+          curl -sf --max-time 5 http://127.0.0.1:18081/health
           echo ""
-          curl -sf -X POST http://127.0.0.1:18081/items \
+          curl -sf --max-time 5 -X POST http://127.0.0.1:18081/items \
             -H "Content-Type: application/json" \
             -d '{"name":"widget","price":9.9,"tags":["rust","fastapi"]}'
           echo ""
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:18081/items \
+          STATUS=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:18081/items \
             -H "Content-Type: application/json" \
             -d '{"name":"","price":-1}')
           test "$STATUS" = "422"
-          kill "$PID" || true
-          wait "$PID" || true
+          pkill -P "$PID" 2>/dev/null || true
+          kill "$PID" 2>/dev/null || true
+          wait "$PID" 2>/dev/null || true
+          trap - EXIT
       - name: End-to-end FastAPI + Pydantic smoke test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -116,3 +124,17 @@ jobs:
           } finally {
             taskkill /T /F /PID $proc.Id 2>$null | Out-Null
           }
+      - name: End-to-end Tkinter windowed GUI smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\fast-onepack.exe build examples/tkinter_demo/app.py `
+            --python "${{ matrix.python-version }}" `
+            --windowed --mode onefile --name tk-demo `
+            --add-data examples/tkinter_demo/assets=assets
+          $report = Join-Path (Resolve-Path dist).Path "tk-report.json"
+          $p = Start-Process -FilePath .\dist\tk-demo.exe -ArgumentList "--smoke-test","--report",$report -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "tk-demo exited with $($p.ExitCode)" }
+          $json = Get-Content $report -Raw | ConvertFrom-Json
+          Write-Host ($json | ConvertTo-Json -Compress)
+          if (-not $json.ok -or $json.counter_text -ne "Clicks: 1") { throw "Unexpected tk-demo report" }

@@ -124,6 +124,126 @@ import os  # noqa: E402
 import runpy  # noqa: E402
 
 
+class _NullWriter:
+    encoding = "utf-8"
+    errors = "replace"
+    closed = False
+
+    def write(self, data) -> int:
+        return len(data) if data is not None else 0
+
+    def writelines(self, lines) -> None:
+        pass
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _ensure_std_streams() -> None:
+    if sys.stdout is None:
+        sys.stdout = _NullWriter()  # type: ignore[assignment]
+    if sys.stderr is None:
+        sys.stderr = _NullWriter()  # type: ignore[assignment]
+
+
+def _find_versioned_dir(parent: str, prefix: str, marker_file: str) -> str | None:
+    if not os.path.isdir(parent):
+        return None
+    matches = []
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return None
+    for name in names:
+        lower = name.lower()
+        if not lower.startswith(prefix):
+            continue
+        suffix = lower[len(prefix) :]
+        if not suffix or not suffix[0].isdigit():
+            continue
+        candidate = os.path.join(parent, name)
+        if os.path.isfile(os.path.join(candidate, marker_file)):
+            matches.append((name, candidate))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
+
+
+def _configure_gui_env(runtime_dir: str, site_dir: str) -> None:
+    # Configure Tcl/Tk library directories when bundled in the runtime.
+    tcl_roots = (
+        (os.path.join(runtime_dir, "tcl"), os.path.join(runtime_dir, "lib"))
+        if os.name == "nt"
+        else (os.path.join(runtime_dir, "lib"), os.path.join(runtime_dir, "tcl"))
+    )
+    existing_tcl = os.environ.get("TCL_LIBRARY")
+    if not existing_tcl or not os.path.isfile(os.path.join(existing_tcl, "init.tcl")):
+        for root in tcl_roots:
+            found = _find_versioned_dir(root, "tcl", "init.tcl")
+            if found:
+                os.environ["TCL_LIBRARY"] = found
+                break
+
+    existing_tk = os.environ.get("TK_LIBRARY")
+    if not existing_tk or not os.path.isfile(os.path.join(existing_tk, "tk.tcl")):
+        for root in tcl_roots:
+            found = _find_versioned_dir(root, "tk", "tk.tcl")
+            if found:
+                os.environ["TK_LIBRARY"] = found
+                break
+
+    # Configure Qt plugin & QML paths when PySide6 / PyQt6 / PyQt5 are bundled.
+    qt_plugin_candidates = (
+        "PySide6/plugins",
+        "PySide6/Qt/plugins",
+        "PyQt6/Qt6/plugins",
+        "PyQt5/Qt5/plugins",
+    )
+    for rel in qt_plugin_candidates:
+        cand = os.path.join(site_dir, rel.replace("/", _SEP))
+        if os.path.isdir(cand):
+            os.environ.setdefault("QT_PLUGIN_PATH", cand)
+            break
+
+    qt_qml_candidates = (
+        "PySide6/qml",
+        "PySide6/Qt/qml",
+        "PyQt6/Qt6/qml",
+        "PyQt5/Qt5/qml",
+    )
+    for rel in qt_qml_candidates:
+        cand = os.path.join(site_dir, rel.replace("/", _SEP))
+        if os.path.isdir(cand):
+            os.environ.setdefault("QML2_IMPORT_PATH", cand)
+            break
+
+    if os.name == "nt":
+        extra_paths = []
+        for rel in ("PySide6", "shiboken6", "PyQt6/Qt6/bin", "PyQt5/Qt5/bin"):
+            cand = os.path.join(site_dir, rel.replace("/", _SEP))
+            if os.path.isdir(cand):
+                extra_paths.append(cand)
+        if extra_paths:
+            cur_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = ";".join(extra_paths) + (";" + cur_path if cur_path else "")
+
+
 def _register_windows_dll_dirs(site_dir: str, runtime_dir: str) -> None:
     if os.name != "nt" or not hasattr(os, "add_dll_directory"):
         return
@@ -237,8 +357,10 @@ def _run_multiprocessing_fork(args: list[str]) -> None:
 
 
 def _main() -> None:
+    _ensure_std_streams()
     os.makedirs(_SITE_DIR, exist_ok=True)
     _register_windows_dll_dirs(_SITE_DIR, _RUNTIME_DIR)
+    _configure_gui_env(_RUNTIME_DIR, _SITE_DIR)
 
     # `sys.executable` IS this native binary, so `sys.frozen = True` makes
     # `multiprocessing.spawn` invoke `[exe_path, "--multiprocessing-fork", ...]`.
@@ -295,5 +417,6 @@ except SystemExit as exc:
     elif isinstance(code, int):
         _fast_onepack.set_exit_code(code)
     else:
+        _ensure_std_streams()
         print(code, file=sys.stderr)
         _fast_onepack.set_exit_code(1)

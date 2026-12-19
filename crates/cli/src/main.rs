@@ -21,7 +21,7 @@ use fast_onepack_runtime::{
 #[command(
     name = "fast-onepack",
     version,
-    about = "Fast Rust packager for FastAPI + Pydantic services with auto python-build-standalone"
+    about = "Fast Rust packager for Python GUI, CLI, and FastAPI services with auto python-build-standalone"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -101,9 +101,9 @@ struct BuildArgs {
     /// Entry specification (`module:attr` for ASGI, or `module` for module/script).
     #[arg(long)]
     entry: Option<String>,
-    /// Entrypoint execution mode.
-    #[arg(long, value_enum, default_value_t = CliEntryKind::Asgi)]
-    entry_kind: CliEntryKind,
+    /// Entrypoint execution mode (auto-detected: `asgi` if `--entry` contains `:`, else `script`).
+    #[arg(long, value_enum)]
+    entry_kind: Option<CliEntryKind>,
     /// Path to virtual environment (or `site-packages`) providing dependencies.
     #[arg(long)]
     venv: Option<PathBuf>,
@@ -161,9 +161,15 @@ struct BuildArgs {
     /// Default uvicorn worker count for ASGI apps (can be overridden at runtime via `--workers`).
     #[arg(long, default_value_t = 1)]
     workers: u16,
-    /// Disable import-aware pruning of optional stdlib native libraries (sqlite3/xml/pyexpat).
+    /// Disable import-aware pruning of optional stdlib native/GUI libraries (sqlite3/xml/tkinter).
     #[arg(long)]
     keep_all_stdlib: bool,
+    /// Hide console window on Windows (uses `fast-onepack-stubw.exe` GUI subsystem launcher).
+    #[arg(long, visible_aliases = ["noconsole", "gui"])]
+    windowed: bool,
+    /// Extra data file or directory bundled into `site/` (`SRC=DEST`, repeatable).
+    #[arg(long = "add-data", value_name = "SRC=DEST")]
+    add_data: Vec<String>,
     /// Optional companion executable(s) copied beside the output binary (e.g. `fast-logd.exe`).
     #[arg(long = "extra-bin")]
     extra_bins: Vec<PathBuf>,
@@ -315,7 +321,8 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         .and_then(|s| s.to_str())
         .unwrap_or("app")
         .to_string();
-    let entry_spec = args.entry.unwrap_or_else(|| match args.entry_kind {
+    let resolved_entry_kind = resolve_entry_kind(args.entry_kind, args.entry.as_deref());
+    let entry_spec = args.entry.unwrap_or_else(|| match resolved_entry_kind {
         CliEntryKind::Asgi => format!("{default_stem}:app"),
         CliEntryKind::Module | CliEntryKind::Script => default_stem.clone(),
     });
@@ -325,6 +332,7 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         .unwrap_or(&default_stem)
         .to_string();
     let app_name = args.name.unwrap_or_else(|| default_stem.clone());
+    let extra_data = collect_add_data_entries(&args.add_data)?;
 
     // 1. Resolve python-build-standalone runtime (auto-matching venv version if omitted).
     let t_rt = Instant::now();
@@ -379,8 +387,8 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
     let compiled_pyc = compile_modules_batch(&compiler_python, &analysis.modules)?;
     let d_cc = t_cc.elapsed();
 
-    // 4. Locate stub executable.
-    let stub_path = locate_stub(args.stub_path.as_deref(), &target)?;
+    // 4. Locate stub executable (console or Windows GUI subsystem).
+    let stub_path = locate_stub(args.stub_path.as_deref(), &target, args.windowed)?;
 
     // 5. Assemble archive entries & write output.
     let t_pack = Instant::now();
@@ -388,14 +396,17 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         CliMode::Onefile => PackMode::Onefile,
         CliMode::Onedir => PackMode::Onedir,
     };
-    let entry_kind = match args.entry_kind {
+    let entry_kind = match resolved_entry_kind {
         CliEntryKind::Asgi => EntrypointKind::Asgi,
         CliEntryKind::Module => EntrypointKind::Module,
         CliEntryKind::Script => EntrypointKind::Script,
     };
 
+    let runtime_trim =
+        compute_runtime_trim_options(args.keep_all_stdlib, &analysis.visited_top_levels);
+
     let mut inputs: Vec<InputEntry> =
-        Vec::with_capacity(compiled_pyc.len() + analysis.assets.len() + 600);
+        Vec::with_capacity(compiled_pyc.len() + analysis.assets.len() + extra_data.len() + 600);
     let mut seen_bytecode_mods = std::collections::BTreeSet::new();
 
     for (mod_info, pyc_bytes) in analysis.modules.iter().zip(compiled_pyc) {
@@ -419,8 +430,9 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
     }
 
     // Pack ALL non-bloat stdlib `.pyc` modules straight into FOPK (zero `python3XX.zip` on disk).
-    let stdlib_entries = collect_stdlib_bytecode_entries(&runtime, &compiler_python)
-        .context("failed to compile stdlib bytecode entries")?;
+    let stdlib_entries =
+        collect_stdlib_bytecode_entries(&runtime, &compiler_python, runtime_trim.keep_tkinter)
+            .context("failed to compile stdlib bytecode entries")?;
     for entry in stdlib_entries {
         if let Some(m) = &entry.module_name
             && seen_bytecode_mods.contains(m)
@@ -455,14 +467,19 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         app_name.clone()
     };
 
-    let runtime_trim =
-        compute_runtime_trim_options(args.keep_all_stdlib, &analysis.visited_top_levels);
+    let mut extra_data_paths = std::collections::BTreeSet::new();
+    for item in &extra_data {
+        extra_data_paths.insert(item.rel_path.clone());
+    }
 
     let final_output = match pack_mode {
         PackMode::Onefile => {
             let rt_entries = collect_runtime_entries_embedded(&runtime, runtime_trim)?;
             inputs.extend(rt_entries);
             for asset in &analysis.assets {
+                if extra_data_paths.contains(&asset.rel_path) {
+                    continue;
+                }
                 inputs.push(InputEntry {
                     path: asset.rel_path.clone(),
                     kind: if asset.is_native {
@@ -473,6 +490,18 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
                     codec_hint: Codec::Zstd,
                     source: InputSource::File(asset.source_path.clone()),
                     executable: asset.executable,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                });
+            }
+            for item in &extra_data {
+                inputs.push(InputEntry {
+                    path: item.rel_path.clone(),
+                    kind: EntryKind::Data,
+                    codec_hint: Codec::Zstd,
+                    source: InputSource::File(item.source_path.clone()),
+                    executable: false,
                     module_name: None,
                     is_package: false,
                     rel_py_path: None,
@@ -502,6 +531,9 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
             let site_dir = bundle_dir.join("site");
             fs::create_dir_all(&site_dir)?;
             for asset in &analysis.assets {
+                if extra_data_paths.contains(&asset.rel_path) {
+                    continue;
+                }
                 let dst = site_dir.join(asset.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
                 if let Some(p) = dst.parent() {
                     fs::create_dir_all(p)?;
@@ -511,6 +543,13 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
                 if asset.executable {
                     let _ = fast_onepack_archive::set_executable_bit(&dst);
                 }
+            }
+            for item in &extra_data {
+                let dst = site_dir.join(item.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Some(p) = dst.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(&item.source_path, &dst)?;
             }
 
             // 3) Copy stub executable + write `app.fopk` containing in-memory bytecode.
@@ -553,7 +592,12 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
 
     let output_bytes = path_size_bytes(&final_output);
     let native_count = analysis.assets.iter().filter(|a| a.is_native).count();
-    let data_count = analysis.assets.len() - native_count;
+    let data_count = analysis
+        .assets
+        .iter()
+        .filter(|a| !a.is_native && !extra_data_paths.contains(&a.rel_path))
+        .count()
+        + extra_data.len();
 
     println!("fast-onepack build succeeded!");
     println!(
@@ -679,7 +723,110 @@ with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
     Ok(results)
 }
 
-fn locate_stub(explicit: Option<&Path>, target: &str) -> Result<PathBuf> {
+fn resolve_entry_kind(explicit: Option<CliEntryKind>, entry_spec: Option<&str>) -> CliEntryKind {
+    if let Some(kind) = explicit {
+        return kind;
+    }
+    if entry_spec.is_some_and(|s| s.contains(':')) {
+        CliEntryKind::Asgi
+    } else {
+        CliEntryKind::Script
+    }
+}
+
+struct AddDataItem {
+    source_path: PathBuf,
+    rel_path: String,
+}
+
+fn normalize_add_data_dest(dest: &str) -> Result<(String, bool)> {
+    let raw = dest.trim();
+    if raw.is_empty() {
+        bail!("--add-data destination must not be empty");
+    }
+    let trailing_sep = raw.ends_with('/') || raw.ends_with('\\');
+    let slashed = raw.replace('\\', "/");
+    if slashed.starts_with('/')
+        || (slashed.len() >= 2
+            && slashed.as_bytes()[1] == b':'
+            && slashed.as_bytes()[0].is_ascii_alphabetic())
+    {
+        bail!("--add-data destination must be a relative path: {dest}");
+    }
+    let mut parts = Vec::new();
+    for seg in slashed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            bail!("--add-data destination must not contain '..': {dest}");
+        }
+        parts.push(seg);
+    }
+    Ok((parts.join("/"), trailing_sep))
+}
+
+fn collect_add_data_entries(specs: &[String]) -> Result<Vec<AddDataItem>> {
+    let mut map = std::collections::BTreeMap::<String, PathBuf>::new();
+    for spec in specs {
+        let Some((src_raw, dest_raw)) = spec.rsplit_once('=') else {
+            bail!("invalid --add-data '{spec}': expected SRC=DEST");
+        };
+        let src = PathBuf::from(src_raw.trim());
+        if !src.exists() {
+            bail!("--add-data source not found: {}", src.display());
+        }
+        let (dest_norm, trailing_sep) = normalize_add_data_dest(dest_raw)?;
+        if src.is_file() {
+            let rel = if dest_norm.is_empty() || trailing_sep {
+                let fname = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .with_context(|| format!("invalid --add-data file name: {}", src.display()))?;
+                if dest_norm.is_empty() {
+                    fname.to_string()
+                } else {
+                    format!("{dest_norm}/{fname}")
+                }
+            } else {
+                dest_norm
+            };
+            map.insert(rel, src);
+        } else if src.is_dir() {
+            for entry in walkdir::WalkDir::new(&src).follow_links(false) {
+                let entry = entry.with_context(|| {
+                    format!("failed to walk --add-data directory {}", src.display())
+                })?;
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                let Ok(sub) = p.strip_prefix(&src) else {
+                    continue;
+                };
+                let sub_slash = sub.to_string_lossy().replace('\\', "/");
+                if sub_slash.starts_with("__pycache__/") || sub_slash.contains("/__pycache__/") {
+                    continue;
+                }
+                let rel = if dest_norm.is_empty() {
+                    sub_slash
+                } else {
+                    format!("{dest_norm}/{sub_slash}")
+                };
+                map.insert(rel, p.to_path_buf());
+            }
+        }
+    }
+    Ok(map
+        .into_iter()
+        .map(|(rel_path, source_path)| AddDataItem {
+            source_path,
+            rel_path,
+        })
+        .collect())
+}
+
+fn locate_stub(explicit: Option<&Path>, target: &str, windowed: bool) -> Result<PathBuf> {
     if let Some(p) = explicit {
         if !p.is_file() {
             bail!("explicit --stub-path not found: {}", p.display());
@@ -687,7 +834,11 @@ fn locate_stub(explicit: Option<&Path>, target: &str) -> Result<PathBuf> {
         return Ok(p.to_path_buf());
     }
     let stub_name = if target.contains("windows") {
-        "fast-onepack-stub.exe"
+        if windowed {
+            "fast-onepack-stubw.exe"
+        } else {
+            "fast-onepack-stub.exe"
+        }
     } else {
         "fast-onepack-stub"
     };
@@ -753,6 +904,9 @@ fn compute_runtime_trim_options(
             keep_xml: visited_top_levels
                 .iter()
                 .any(|m| m == "xml" || m == "pyexpat" || m == "plistlib" || m == "lxml"),
+            keep_tkinter: visited_top_levels.iter().any(|m| {
+                m == "tkinter" || m == "_tkinter" || m == "turtle" || m == "customtkinter"
+            }),
         }
     }
 }
@@ -770,18 +924,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_runtime_trim_options_tracks_sqlite_and_xml() {
+    fn compute_runtime_trim_options_tracks_sqlite_xml_and_tkinter() {
         let none = compute_runtime_trim_options(false, &["fastapi".into(), "pydantic".into()]);
         assert!(!none.keep_sqlite);
         assert!(!none.keep_xml);
+        assert!(!none.keep_tkinter);
 
-        let both = compute_runtime_trim_options(false, &["aiosqlite".into(), "lxml".into()]);
-        assert!(both.keep_sqlite);
-        assert!(both.keep_xml);
+        let all_detected = compute_runtime_trim_options(
+            false,
+            &["aiosqlite".into(), "lxml".into(), "customtkinter".into()],
+        );
+        assert!(all_detected.keep_sqlite);
+        assert!(all_detected.keep_xml);
+        assert!(all_detected.keep_tkinter);
+
+        let tk = compute_runtime_trim_options(false, &["tkinter".into()]);
+        assert!(tk.keep_tkinter);
+        assert!(!tk.keep_sqlite);
 
         let forced = compute_runtime_trim_options(true, &[]);
         assert!(forced.keep_sqlite);
         assert!(forced.keep_xml);
+        assert!(forced.keep_tkinter);
+    }
+
+    #[test]
+    fn resolve_entry_kind_auto_detects_asgi_and_script() {
+        assert!(matches!(
+            resolve_entry_kind(None, Some("app:app")),
+            CliEntryKind::Asgi
+        ));
+        assert!(matches!(
+            resolve_entry_kind(None, Some("main")),
+            CliEntryKind::Script
+        ));
+        assert!(matches!(
+            resolve_entry_kind(None, None),
+            CliEntryKind::Script
+        ));
+        assert!(matches!(
+            resolve_entry_kind(Some(CliEntryKind::Module), Some("pkg:ignored")),
+            CliEntryKind::Module
+        ));
+    }
+
+    #[test]
+    fn collect_add_data_entries_handles_files_dirs_and_rejects_traversal() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-cli-data-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("assets/__pycache__")).unwrap();
+        let logo = tmp.join("assets/logo.txt");
+        let cfg = tmp.join("config.json");
+        fs::write(&logo, b"img").unwrap();
+        fs::write(tmp.join("assets/__pycache__/ignored.pyc"), b"pyc").unwrap();
+        fs::write(&cfg, b"{}").unwrap();
+
+        let items = collect_add_data_entries(&[
+            format!("{}=assets", tmp.join("assets").display()),
+            format!("{}=cfg/app.json", cfg.display()),
+            format!("{}=.", cfg.display()),
+        ])
+        .unwrap();
+        let rels: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["assets/logo.txt", "cfg/app.json", "config.json"]);
+
+        assert!(collect_add_data_entries(&[format!("{}=../escape", cfg.display())]).is_err());
+        assert!(collect_add_data_entries(&[format!("{}=/abs", cfg.display())]).is_err());
+        assert!(collect_add_data_entries(&[format!("{}=C:/abs", cfg.display())]).is_err());
+        assert!(collect_add_data_entries(&["missing-no-eq".to_string()]).is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

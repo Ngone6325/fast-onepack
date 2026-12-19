@@ -159,11 +159,12 @@ impl ResolvedRuntime {
     }
 }
 
-/// Options controlling import-aware pruning of optional stdlib native libraries.
+/// Options controlling import-aware pruning of optional stdlib native/GUI libraries.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RuntimeTrimOptions {
     pub keep_sqlite: bool,
     pub keep_xml: bool,
+    pub keep_tkinter: bool,
 }
 
 impl RuntimeTrimOptions {
@@ -171,6 +172,7 @@ impl RuntimeTrimOptions {
         Self {
             keep_sqlite: true,
             keep_xml: true,
+            keep_tkinter: true,
         }
     }
 }
@@ -725,21 +727,32 @@ fn create_runtime_symlink(link_path: &Path, target: &str) -> io::Result<()> {
 }
 
 /// Check whether a relative path inside a `python-build-standalone` runtime should be stripped
-/// to keep packaged FastAPI/Pydantic binaries lean.
+/// to keep packaged non-GUI binaries lean.
 pub fn should_trim_runtime_path(rel_slash: &str) -> bool {
+    should_trim_runtime_path_opts(rel_slash, false)
+}
+
+/// Same as [`should_trim_runtime_path`], optionally retaining Tcl/Tk libraries and `tkinter/`.
+pub fn should_trim_runtime_path_opts(rel_slash: &str, keep_tkinter: bool) -> bool {
     if rel_slash == ".ready" {
         return true;
     }
     let lower = rel_slash.to_ascii_lowercase();
     let lower_dir = format!("{lower}/");
-    let top_trim_prefixes = [
+    let always_trim_prefixes = [
         "include/",
         "libs/",
         "scripts/",
-        "tcl/",
         "share/",
+        "tcl/nmake/",
         "lib/pkgconfig/",
         "lib/python3.",
+        "dlls/_test",
+        "dlls/_msi",
+        "dlls/winsound",
+    ];
+    let tk_trim_prefixes = [
+        "tcl/",
         "lib/tcl",
         "lib/tk",
         "lib/itcl",
@@ -749,17 +762,14 @@ pub fn should_trim_runtime_path(rel_slash: &str) -> bool {
         "dlls/tcl",
         "dlls/tk",
         "dlls/_tkinter",
-        "dlls/_test",
-        "dlls/_msi",
-        "dlls/winsound",
     ];
-    for prefix in top_trim_prefixes {
+    for prefix in always_trim_prefixes {
         if prefix == "lib/python3." {
-            // Only trim known bloat subdirs inside `lib/python3.X/` on Linux.
+            // Only trim known bloat subdirs inside `lib/python3.X/` on Linux/macOS.
             if lower.starts_with("lib/python3.")
                 && let Some((_, rest)) = lower.split_once('/')
                 && let Some((_, inner)) = rest.split_once('/')
-                && is_stdlib_bloat(inner)
+                && is_stdlib_bloat(inner, keep_tkinter)
             {
                 return true;
             }
@@ -767,21 +777,30 @@ pub fn should_trim_runtime_path(rel_slash: &str) -> bool {
             return true;
         }
     }
-    if let Some(inner) = lower.strip_prefix("lib/")
-        && is_stdlib_bloat(inner)
+    if !keep_tkinter
+        && tk_trim_prefixes
+            .iter()
+            .any(|prefix| lower.starts_with(prefix) || lower_dir.starts_with(prefix))
     {
+        return true;
+    }
+    if let Some(inner) = lower.strip_prefix("lib/")
+        && is_stdlib_bloat(inner, keep_tkinter)
+    {
+        return true;
+    }
+    if keep_tkinter && (lower == "tcl/tclconfig.sh" || lower == "tcl/tclooconfig.sh") {
         return true;
     }
     lower.ends_with(".pdb") || lower.ends_with(".a") || lower.ends_with(".lib")
 }
 
-fn is_stdlib_bloat(inner_lower: &str) -> bool {
+fn is_stdlib_bloat(inner_lower: &str, keep_tkinter: bool) -> bool {
     let inner_dir = format!("{inner_lower}/");
     let bloat = [
         "test/",
         "tests/",
         "idlelib/",
-        "tkinter/",
         "turtledemo/",
         "ensurepip/",
         "site-packages/",
@@ -793,6 +812,9 @@ fn is_stdlib_bloat(inner_lower: &str) -> bool {
     if bloat.iter().any(|p| inner_dir.starts_with(p)) {
         return true;
     }
+    if !keep_tkinter && inner_dir.starts_with("tkinter/") {
+        return true;
+    }
     inner_lower.contains("/__pycache__/")
         || inner_lower.ends_with(".pyc")
         || inner_lower.ends_with(".pyo")
@@ -801,16 +823,16 @@ fn is_stdlib_bloat(inner_lower: &str) -> bool {
 /// Check whether a relative path inside a `python-build-standalone` runtime should be stripped
 /// when stdlib `.py` sources are packaged into `python3XX.zip` instead of kept on disk.
 pub fn should_trim_runtime_path_with_zip(rel_slash: &str, trim: RuntimeTrimOptions) -> bool {
-    if should_trim_runtime_path(rel_slash) {
+    if should_trim_runtime_path_opts(rel_slash, trim.keep_tkinter) {
         return true;
     }
     let lower = rel_slash.to_ascii_lowercase();
-    // Always drop GUI launcher & test C extensions on server runtimes.
+    // Always drop GUI launcher & test C extensions.
     if lower == "pythonw.exe"
         || lower.starts_with("dlls/_ctypes_test")
         || lower.contains("/lib-dynload/_ctypes_test")
         || lower.contains("/lib-dynload/_test")
-        || lower.contains("/lib-dynload/_tkinter")
+        || (!trim.keep_tkinter && lower.contains("/lib-dynload/_tkinter"))
     {
         return true;
     }
@@ -872,11 +894,13 @@ pub fn should_trim_runtime_path_embedded(rel_slash: &str, trim: RuntimeTrimOptio
 pub fn collect_stdlib_bytecode_entries(
     runtime: &ResolvedRuntime,
     compiler_python: &Path,
+    keep_tkinter: bool,
 ) -> Result<Vec<InputEntry>> {
     let cache_dir = default_cache_root().join("stdlib-pyc");
     fs::create_dir_all(&cache_dir)?;
+    let tk_suffix = if keep_tkinter { "-tk" } else { "" };
     let bundle_name = format!(
-        "{}-{}+{}.fopk-cache",
+        "{}-{}+{}{tk_suffix}.fopk-cache",
         runtime.target, runtime.python_version, runtime.release_tag
     );
     let cache_file = cache_dir.join(bundle_name);
@@ -906,7 +930,7 @@ pub fn collect_stdlib_bytecode_entries(
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if should_trim_runtime_path(&rel_from_rt) {
+            if should_trim_runtime_path_opts(&rel_from_rt, keep_tkinter) {
                 continue;
             }
             let rel_in_stdlib = path
@@ -1562,5 +1586,92 @@ mod tests {
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, vec!["DLLs/_ssl.pyd", "python312.dll"]);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn keep_tkinter_preserves_tcl_tk_and_drops_dev_scripts() {
+        let default_trim = RuntimeTrimOptions::default();
+        assert!(should_trim_runtime_path_embedded(
+            "tcl/tcl8.6/init.tcl",
+            default_trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "DLLs/tcl86t.dll",
+            default_trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "DLLs/tk86t.dll",
+            default_trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "DLLs/_tkinter.pyd",
+            default_trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "lib/python3.12/lib-dynload/_tkinter.cpython-312-x86_64-linux-gnu.so",
+            default_trim
+        ));
+        assert!(should_trim_runtime_path_opts(
+            "Lib/tkinter/__init__.py",
+            false
+        ));
+
+        let tk_trim = RuntimeTrimOptions {
+            keep_tkinter: true,
+            ..Default::default()
+        };
+        assert!(!should_trim_runtime_path_embedded(
+            "tcl/tcl8.6/init.tcl",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "tcl/tk8.6/tk.tcl",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/tcl8.6/init.tcl",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/tk8.6/tk.tcl",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "DLLs/tcl86t.dll",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "DLLs/tk86t.dll",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "DLLs/_tkinter.pyd",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/python3.12/lib-dynload/_tkinter.cpython-312-x86_64-linux-gnu.so",
+            tk_trim
+        ));
+        assert!(!should_trim_runtime_path_opts(
+            "Lib/tkinter/__init__.py",
+            true
+        ));
+        assert!(!should_trim_runtime_path_opts(
+            "lib/python3.12/tkinter/__init__.py",
+            true
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "tcl/nmake/rules.vc",
+            tk_trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "tcl/tclConfig.sh",
+            tk_trim
+        ));
+        assert!(should_trim_runtime_path_embedded("tcl/tcl86t.lib", tk_trim));
+        assert!(should_trim_runtime_path_embedded(
+            "DLLs/_testclinic.pyd",
+            tk_trim
+        ));
     }
 }

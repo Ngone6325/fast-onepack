@@ -1,0 +1,11 @@
+name = "tkinter"
+triggers = ["tkinter", "_tkinter", "turtle"]
+hidden_imports = [
+    "tkinter.ttk",
+    "tkinter.messagebox",
+    "tkinter.filedialog",
+    "tkinter.colorchooser",
+    "tkinter.font",
+    "tkinter.scrolledtext",
+    "tkinter.simpledialog",
+]

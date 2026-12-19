@@ -63,6 +63,13 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
         "fast_gmssld.toml",
         include_str!("../../../rules/fast_gmssld.toml"),
     ),
+    ("tkinter.toml", include_str!("../../../rules/tkinter.toml")),
+    (
+        "customtkinter.toml",
+        include_str!("../../../rules/customtkinter.toml"),
+    ),
+    ("pyside6.toml", include_str!("../../../rules/pyside6.toml")),
+    ("pyqt6.toml", include_str!("../../../rules/pyqt6.toml")),
 ];
 
 /// Load all built-in declarative rules compiled into the binary.
@@ -104,6 +111,10 @@ mod tests {
         assert!(rules.iter().any(|r| r.name == "uvicorn"));
         assert!(rules.iter().any(|r| r.name == "fast_logd"));
         assert!(rules.iter().any(|r| r.name == "fast_gmssld"));
+        assert!(rules.iter().any(|r| r.name == "tkinter"));
+        assert!(rules.iter().any(|r| r.name == "customtkinter"));
+        assert!(rules.iter().any(|r| r.name == "pyside6"));
+        assert!(rules.iter().any(|r| r.name == "pyqt6"));
     }
 
     #[test]
