@@ -40,6 +40,10 @@ pub struct PackageRule {
     /// Slash-normalized package asset path prefixes to omit (e.g. dev headers/metatypes).
     #[serde(default)]
     pub exclude_asset_prefixes: Vec<String>,
+    /// Slash-normalized `.py` path prefixes to also copy onto disk as raw data assets
+    /// (for loaders such as `cv2/__init__.py` that `open()` config `.py` files directly).
+    #[serde(default)]
+    pub include_source_assets: Vec<String>,
     /// Sibling shared-library directories inside `site-packages` (e.g. `numpy.libs`, `pillow.libs`),
     /// matched case-insensitively and collected recursively as assets.
     #[serde(default)]
@@ -98,6 +102,18 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
         include_str!("../../../rules/sqlalchemy.toml"),
     ),
     ("pywin32.toml", include_str!("../../../rules/pywin32.toml")),
+    ("pandas.toml", include_str!("../../../rules/pandas.toml")),
+    ("scipy.toml", include_str!("../../../rules/scipy.toml")),
+    (
+        "matplotlib.toml",
+        include_str!("../../../rules/matplotlib.toml"),
+    ),
+    ("opencv.toml", include_str!("../../../rules/opencv.toml")),
+    ("boto3.toml", include_str!("../../../rules/boto3.toml")),
+    ("flask.toml", include_str!("../../../rules/flask.toml")),
+    ("django.toml", include_str!("../../../rules/django.toml")),
+    ("psycopg.toml", include_str!("../../../rules/psycopg.toml")),
+    ("asyncpg.toml", include_str!("../../../rules/asyncpg.toml")),
 ];
 
 /// Load all built-in declarative rules compiled into the binary.
@@ -134,6 +150,7 @@ mod tests {
     #[test]
     fn builtin_rules_parse_cleanly() {
         let rules = load_builtin_rules().unwrap();
+        assert_eq!(rules.len(), 30);
         assert!(rules.iter().any(|r| r.name == "fastapi"));
         assert!(rules.iter().any(|r| r.name == "pydantic"));
         assert!(rules.iter().any(|r| r.name == "uvicorn"));
@@ -167,7 +184,13 @@ mod tests {
 
         let numpy = rules.iter().find(|r| r.name == "numpy").unwrap();
         assert_eq!(numpy.include_libs_dirs, vec!["numpy.libs"]);
-        assert!(numpy.exclude_modules.iter().any(|m| m == "numpy.testing"));
+        assert!(
+            numpy
+                .exclude_modules
+                .iter()
+                .any(|m| m == "numpy.testing.tests")
+        );
+        assert!(!numpy.exclude_modules.iter().any(|m| m == "numpy.testing"));
         assert!(numpy.exclude_modules.iter().any(|m| m == "numpy.distutils"));
         assert!(
             numpy
@@ -249,6 +272,150 @@ mod tests {
         for di in ["pywin32", "docker"] {
             assert!(pywin32.include_dist_info.iter().any(|x| x == di));
         }
+
+        let pandas = rules.iter().find(|r| r.name == "pandas").unwrap();
+        assert_eq!(pandas.triggers, vec!["pandas"]);
+        assert_eq!(pandas.include_packages, vec!["pandas"]);
+        assert_eq!(pandas.include_libs_dirs, vec!["pandas.libs"]);
+        assert_eq!(pandas.hidden_imports, vec!["_strptime"]);
+        assert_eq!(pandas.include_dist_info, vec!["pandas"]);
+        assert!(pandas.exclude_modules.iter().any(|m| m == "pandas.tests"));
+        assert!(
+            pandas
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "pandas/tests/")
+        );
+        assert!(
+            pandas
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "pandas/_libs/include/")
+        );
+
+        let scipy = rules.iter().find(|r| r.name == "scipy").unwrap();
+        assert_eq!(scipy.triggers, vec!["scipy"]);
+        assert_eq!(scipy.include_packages, vec!["scipy"]);
+        assert_eq!(scipy.include_libs_dirs, vec!["scipy.libs"]);
+        assert_eq!(scipy.include_dist_info, vec!["scipy"]);
+        assert_eq!(scipy.exclude_modules.len(), 35);
+        assert_eq!(scipy.exclude_asset_prefixes.len(), 35);
+        assert!(scipy.exclude_modules.iter().any(|m| m == "scipy.datasets"));
+        assert!(
+            scipy
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "scipy/linalg/tests/")
+        );
+        assert!(
+            scipy
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "scipy/sparse/linalg/tests/")
+        );
+
+        let matplotlib = rules.iter().find(|r| r.name == "matplotlib").unwrap();
+        assert_eq!(matplotlib.triggers, vec!["matplotlib"]);
+        assert_eq!(matplotlib.include_packages, vec!["matplotlib"]);
+        for di in [
+            "matplotlib",
+            "contourpy",
+            "kiwisolver",
+            "cycler",
+            "pyparsing",
+            "fonttools",
+        ] {
+            assert!(matplotlib.include_dist_info.iter().any(|x| x == di));
+        }
+        assert_eq!(matplotlib.exclude_modules, vec!["matplotlib.tests"]);
+        assert!(
+            matplotlib
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "matplotlib/tests/")
+        );
+        assert!(
+            matplotlib
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "matplotlib/mpl-data/sample_data/")
+        );
+
+        let opencv = rules.iter().find(|r| r.name == "opencv").unwrap();
+        assert_eq!(opencv.triggers, vec!["cv2"]);
+        assert_eq!(opencv.include_packages, vec!["cv2"]);
+        assert_eq!(
+            opencv.include_source_assets,
+            vec!["cv2/config.py", "cv2/config-"]
+        );
+        for d in [
+            "opencv_python.libs",
+            "opencv_python_headless.libs",
+            "opencv_contrib_python.libs",
+        ] {
+            assert!(opencv.include_libs_dirs.iter().any(|x| x == d));
+        }
+        for di in [
+            "opencv-python",
+            "opencv-python-headless",
+            "opencv-contrib-python",
+        ] {
+            assert!(opencv.include_dist_info.iter().any(|x| x == di));
+        }
+
+        let boto3 = rules.iter().find(|r| r.name == "boto3").unwrap();
+        assert_eq!(boto3.triggers, vec!["boto3", "botocore"]);
+        assert_eq!(
+            boto3.include_packages,
+            vec!["boto3", "botocore", "s3transfer"]
+        );
+        assert_eq!(
+            boto3.include_dist_info,
+            vec!["boto3", "botocore", "s3transfer", "jmespath"]
+        );
+
+        let flask = rules.iter().find(|r| r.name == "flask").unwrap();
+        assert_eq!(flask.triggers, vec!["flask"]);
+        assert_eq!(flask.include_packages, vec!["flask"]);
+        for di in [
+            "Flask",
+            "Werkzeug",
+            "Jinja2",
+            "itsdangerous",
+            "click",
+            "blinker",
+        ] {
+            assert!(flask.include_dist_info.iter().any(|x| x == di));
+        }
+
+        let django = rules.iter().find(|r| r.name == "django").unwrap();
+        assert_eq!(django.triggers, vec!["django"]);
+        assert_eq!(django.include_packages, vec!["django"]);
+        assert_eq!(
+            django.include_dist_info,
+            vec!["Django", "asgiref", "sqlparse"]
+        );
+
+        let psycopg = rules.iter().find(|r| r.name == "psycopg").unwrap();
+        assert_eq!(psycopg.triggers, vec!["psycopg", "psycopg_binary"]);
+        assert_eq!(
+            psycopg.include_packages,
+            vec!["psycopg", "psycopg_binary", "psycopg_pool"]
+        );
+        assert_eq!(psycopg.include_libs_dirs, vec!["psycopg_binary.libs"]);
+        assert_eq!(
+            psycopg.include_dist_info,
+            vec!["psycopg", "psycopg-binary", "psycopg-pool"]
+        );
+
+        let asyncpg = rules.iter().find(|r| r.name == "asyncpg").unwrap();
+        assert_eq!(asyncpg.triggers, vec!["asyncpg"]);
+        assert_eq!(asyncpg.include_packages, vec!["asyncpg"]);
+        assert_eq!(
+            asyncpg.hidden_imports,
+            vec!["asyncpg.pgproto.pgproto", "asyncpg.protocol.protocol"]
+        );
+        assert_eq!(asyncpg.include_dist_info, vec!["asyncpg"]);
     }
 
     #[test]

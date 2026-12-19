@@ -1,0 +1,20 @@
+name = "opencv"
+triggers = ["cv2"]
+# OpenCV loads `cv2/config*.py` and Haar/LBP cascades from `cv2/data/` at runtime,
+# and links native libs from sibling `opencv_*python*.libs/`.
+include_packages = ["cv2"]
+# `cv2/__init__.py` opens `cv2/config.py` and `cv2/config-3*.py` directly from disk.
+include_source_assets = [
+    "cv2/config.py",
+    "cv2/config-",
+]
+include_libs_dirs = [
+    "opencv_python.libs",
+    "opencv_python_headless.libs",
+    "opencv_contrib_python.libs",
+]
+include_dist_info = [
+    "opencv-python",
+    "opencv-python-headless",
+    "opencv-contrib-python",
+]

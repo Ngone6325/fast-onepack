@@ -1,0 +1,18 @@
+name = "matplotlib"
+triggers = ["matplotlib"]
+# Keep `mpl-data/fonts/`, `mpl-data/stylelib/`, `mpl-data/images/`, and
+# `mpl-data/matplotlibrc` intact for offline rendering; prune only tests and sample data.
+include_packages = ["matplotlib"]
+include_dist_info = [
+    "matplotlib",
+    "contourpy",
+    "kiwisolver",
+    "cycler",
+    "pyparsing",
+    "fonttools",
+]
+exclude_modules = ["matplotlib.tests"]
+exclude_asset_prefixes = [
+    "matplotlib/tests/",
+    "matplotlib/mpl-data/sample_data/",
+]

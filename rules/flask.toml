@@ -1,0 +1,11 @@
+name = "flask"
+triggers = ["flask"]
+include_packages = ["flask"]
+include_dist_info = [
+    "Flask",
+    "Werkzeug",
+    "Jinja2",
+    "itsdangerous",
+    "click",
+    "blinker",
+]

@@ -292,6 +292,10 @@ class FastOnepackFinder:
         self._namespaces = namespaces
 
     def find_spec(self, fullname: str, path=None, target=None):
+        # `cv2/__init__.py` pops itself from `sys.modules`, sets `sys.OpenCV_LOADER = True`,
+        # and re-imports `"cv2"` to load the native extension from `site/cv2/` via `PathFinder`.
+        if fullname == "cv2" and getattr(sys, "OpenCV_LOADER", False):
+            return None
         info = self._modules.get(fullname)
         if info is None:
             ns_rel = fullname.replace(".", "/")

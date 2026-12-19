@@ -13,7 +13,7 @@ crates/
 ├── analyzer/  # Parallel Python import scanner + TOML declarative rules + PE/ELF/Mach-O dep inspector (goblin)
 ├── stub/      # Embedded-CPython Rust launchers: console (`fast-onepack-stub`) & Windows GUI (`fast-onepack-stubw`)
 └── cli/       # `fast-onepack` CLI (`build`, `inspect`, `runtime`, `cache`)
-rules/         # Embedded rules for Tkinter, CustomTkinter, PySide6, PyQt6, Pillow, requests, certifi, numpy, cryptography, FastAPI, Starlette, Pydantic v2, Uvicorn, anyio, httptools, fast-logd, fast-gmssld
+rules/         # 30 embedded rules (GUI, web/cloud, data/CV, DB, crypto, Win32, etc.)
 ```
 
 ## Quick Start
@@ -59,8 +59,8 @@ fast-onepack inspect dist/demo-api.exe
 
 ## Built-in Library Support
 
-- **Rules**: `tkinter`, `customtkinter`, `pyside6`, `pyqt6`, `pillow`, `requests`, `certifi`, `numpy`, `cryptography`, `fastapi`, `starlette`, `pydantic`, `uvicorn`, `anyio`, `httptools`, `fast_logd`, `fast_gmssld`.
-- **Native sibling `*.libs/` directories**: Rules support `include_libs_dirs` (case-insensitive matching), bundling delvewheel/auditwheel directories such as `numpy.libs/`, `pillow.libs/`, and `cryptography.libs/` alongside package data while trimming test/header/dev assets.
+- **Rules (30 built-in)**: `tkinter`, `customtkinter`, `pyside6`, `pyqt6`, `pillow`, `requests`, `certifi`, `numpy`, `pandas`, `scipy`, `matplotlib`, `opencv` (`cv2`), `boto3`, `flask`, `django`, `sqlalchemy`, `psycopg`, `asyncpg`, `greenlet`, `tzdata`, `cryptography`, `pywin32`, `fastapi`, `starlette`, `pydantic`, `uvicorn`, `anyio`, `httptools`, `fast_logd`, `fast_gmssld`.
+- **Native sibling `*.libs/` directories & source assets**: Rules support `include_libs_dirs` (case-insensitive matching), bundling delvewheel/auditwheel directories such as `numpy.libs/`, `pandas.libs/`, `scipy.libs/`, `pillow.libs/`, `cryptography.libs/`, `opencv_*python*.libs/`, and `psycopg_binary.libs/` alongside package data while trimming test/header/dev assets. Rules also support `include_source_assets` to keep required `.py` loader configs on disk (e.g. `cv2/config.py`, `cv2/config-*.py`), paired with a `sys.OpenCV_LOADER` guard in `FastOnepackFinder.find_spec` so `cv2` loads its native extension cleanly.
 - **`importlib.resources` & virtual metadata/tzdata**: By default (`virtual_data = true`), `*.dist-info/` and `tzdata/` files are packed inside `FOPK` as `virtual_data` entries and served in-memory via `_fast_onepack.read_data` (`importlib.metadata` and `importlib.resources.files()` / `zoneinfo`) with zero disk extraction in both `--onefile` and `--onedir`. Native libraries, `certifi/cacert.pem`, and `--add-data` files stay on disk so C APIs like `certifi.where()` keep working via `FileReader` / mixed disk fallback.
 - **Consolidated `--mode onedir` layout**: Writes `<app>.exe` (and any `--extra-bin`) alongside `_internal/{runtime,site,app.fopk}` (`Contents/MacOS/_internal/` on macOS `.app` bundles), while the stub remains backward-compatible with the legacy flat `exe_dir/{runtime,site,app.fopk}` layout when `_internal/app.fopk` is absent.
 

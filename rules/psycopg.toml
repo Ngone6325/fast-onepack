@@ -1,0 +1,7 @@
+name = "psycopg"
+triggers = ["psycopg", "psycopg_binary"]
+# psycopg_binary bundles libpq/OpenSSL shared libraries in sibling `psycopg_binary.libs/`
+# (delvewheel on Windows, auditwheel on Linux).
+include_packages = ["psycopg", "psycopg_binary", "psycopg_pool"]
+include_libs_dirs = ["psycopg_binary.libs"]
+include_dist_info = ["psycopg", "psycopg-binary", "psycopg-pool"]

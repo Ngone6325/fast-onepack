@@ -1,0 +1,5 @@
+name = "boto3"
+triggers = ["boto3", "botocore"]
+# Keep `botocore/data/` JSON service models intact on disk as data assets.
+include_packages = ["boto3", "botocore", "s3transfer"]
+include_dist_info = ["boto3", "botocore", "s3transfer", "jmespath"]

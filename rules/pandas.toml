@@ -1,0 +1,15 @@
+name = "pandas"
+triggers = ["pandas"]
+# Pandas links C/C++ shared libraries from sibling `pandas.libs/`
+# (delvewheel on Windows, auditwheel on Linux).
+# Keep `pandas/io/formats/templates/` intact so `DataFrame.style` works.
+include_packages = ["pandas"]
+include_libs_dirs = ["pandas.libs"]
+# `pandas/_libs/tslibs/fields.pyx` imports `_strptime` from Cython (invisible to AST scanning).
+hidden_imports = ["_strptime"]
+include_dist_info = ["pandas"]
+exclude_modules = ["pandas.tests"]
+exclude_asset_prefixes = [
+    "pandas/tests/",
+    "pandas/_libs/include/",
+]

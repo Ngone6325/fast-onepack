@@ -1,0 +1,8 @@
+name = "asyncpg"
+triggers = ["asyncpg"]
+include_packages = ["asyncpg"]
+hidden_imports = [
+    "asyncpg.pgproto.pgproto",
+    "asyncpg.protocol.protocol",
+]
+include_dist_info = ["asyncpg"]

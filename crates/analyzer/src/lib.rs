@@ -158,6 +158,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         excludes.insert(ex.clone());
     }
     let mut excluded_asset_prefixes: Vec<String> = Vec::new();
+    let mut included_source_assets: Vec<String> = Vec::new();
 
     // Index search roots: entry dir + extra_src_dirs first (user code wins), then site_dirs.
     let mut search_roots = Vec::new();
@@ -448,6 +449,12 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                         excluded_asset_prefixes.push(norm);
                     }
                 }
+                for prefix in &rule.include_source_assets {
+                    let norm = normalize_source_asset_prefix(prefix);
+                    if !norm.is_empty() && !included_source_assets.contains(&norm) {
+                        included_source_assets.push(norm);
+                    }
+                }
                 for lib_dir in &rule.include_libs_dirs {
                     let norm = normalize_libs_dir(lib_dir);
                     if !norm.is_empty() {
@@ -475,6 +482,14 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         !is_excluded_asset(rel, &excluded_asset_prefixes)
             && !native_ext_module_name(rel).is_some_and(|m| is_excluded(&m, &excludes))
     });
+    // Likewise, collect explicitly requested `.py` source assets (e.g. `cv2/config*.py`)
+    // regardless of whether the rule fired before or after `collect_whole_package`.
+    collect_source_assets(
+        &site_dirs,
+        &included_source_assets,
+        &excluded_asset_prefixes,
+        &mut assets_map,
+    );
 
     // 4. Also grab any native extensions directly at top-level of site-packages whose module name was imported.
     for sp in &site_dirs {
@@ -1028,6 +1043,70 @@ fn is_excluded_asset(rel_slash: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|p| lower.starts_with(p))
 }
 
+fn normalize_source_asset_prefix(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    while s.starts_with('/') {
+        s.remove(0);
+    }
+    if s.is_empty() || !s.contains('/') || s.split('/').any(|seg| seg == ".." || seg == ".") {
+        return String::new();
+    }
+    s
+}
+
+fn collect_source_assets(
+    site_dirs: &[PathBuf],
+    prefixes: &[String],
+    excluded_asset_prefixes: &[String],
+    assets_map: &mut BTreeMap<String, SiteAssetFile>,
+) {
+    if prefixes.is_empty() {
+        return;
+    }
+    let mut walk_dirs = BTreeSet::new();
+    for p in prefixes {
+        if let Some((dir, _)) = p.rsplit_once('/')
+            && !dir.is_empty()
+        {
+            walk_dirs.insert(dir.to_string());
+        }
+    }
+    for sp in site_dirs {
+        for rel_dir in &walk_dirs {
+            let dir = sp.join(rel_dir);
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(&dir).follow_links(false).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(sp) else {
+                    continue;
+                };
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                let lower = rel_slash.to_ascii_lowercase();
+                if !lower.ends_with(".py")
+                    || lower.contains("/__pycache__/")
+                    || is_excluded_asset(&rel_slash, excluded_asset_prefixes)
+                    || !prefixes.iter().any(|p| lower.starts_with(p))
+                {
+                    continue;
+                }
+                assets_map
+                    .entry(rel_slash.clone())
+                    .or_insert_with(|| SiteAssetFile {
+                        source_path: path.to_path_buf(),
+                        rel_path: rel_slash,
+                        is_native: false,
+                        executable: false,
+                    });
+            }
+        }
+    }
+}
+
 /// Filter non-runtime source/typing/agent files when collecting whole packages from `site-packages`.
 /// Keeps `cffi/*.h` because `cffi.recompiler` reads those headers when invoked at runtime.
 fn is_non_runtime_package_asset(rel_slash: &str) -> bool {
@@ -1342,13 +1421,15 @@ mod tests {
         assert_eq!(normalize_libs_dir("a/b.libs"), "");
         assert_eq!(normalize_libs_dir("."), "");
 
-        let excludes: BTreeSet<String> = ["numpy.testing", "numpy.f2py.tests"]
+        let excludes: BTreeSet<String> = ["numpy.testing.tests", "numpy.f2py.tests"]
             .into_iter()
             .map(String::from)
             .collect();
-        assert!(is_excluded("numpy.testing", &excludes));
-        assert!(is_excluded("numpy.testing._private.utils", &excludes));
+        assert!(is_excluded("numpy.testing.tests", &excludes));
+        assert!(is_excluded("numpy.testing.tests.test_utils", &excludes));
         assert!(is_excluded("numpy.f2py.tests.test_f2py", &excludes));
+        assert!(!is_excluded("numpy.testing", &excludes));
+        assert!(!is_excluded("numpy.testing._private.utils", &excludes));
         assert!(!is_excluded("numpy.testing_extra", &excludes));
         assert!(!is_excluded("numpy.f2py.crackfortran", &excludes));
     }
@@ -1438,6 +1519,7 @@ mod tests {
             "numpy/f2py/tests",
             "numpy/random/tests",
             "numpy/testing/_private",
+            "numpy/testing/tests",
             "numpy/distutils",
             "numpy.libs",
             "numpy-2.1.0.dist-info",
@@ -1477,6 +1559,7 @@ mod tests {
         fs::write(sp_dir.join("numpy/f2py/tests/test_f2py.py"), "").unwrap();
         fs::write(sp_dir.join("numpy/random/tests/data.csv"), "a,b\n").unwrap();
         fs::write(sp_dir.join("numpy/testing/_private/utils.py"), "").unwrap();
+        fs::write(sp_dir.join("numpy/testing/tests/test_utils.py"), "").unwrap();
         fs::write(sp_dir.join("numpy/distutils/core.py"), "").unwrap();
         fs::write(
             sp_dir.join("numpy-2.1.0.dist-info/METADATA"),
@@ -1508,7 +1591,8 @@ mod tests {
         assert!(mods.contains("numpy._core"));
         assert!(!mods.contains("numpy._core.tests.test_api"));
         assert!(!mods.contains("numpy.f2py.tests.test_f2py"));
-        assert!(!mods.contains("numpy.testing._private.utils"));
+        assert!(mods.contains("numpy.testing._private.utils"));
+        assert!(!mods.contains("numpy.testing.tests.test_utils"));
         assert!(!mods.contains("numpy.distutils.core"));
 
         assert!(assets.contains("numpy/_core/_multiarray_umath.cp312-win_amd64.pyd"));
@@ -1520,6 +1604,64 @@ mod tests {
         assert!(!assets.contains("numpy/_core/lib/npymath.lib"));
         assert!(!assets.contains("numpy/core/include/numpy/old.h"));
         assert!(!assets.contains("numpy/random/tests/data.csv"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opencv_rule_keeps_config_source_assets_on_disk() {
+        let tmp = temp_dir("opencv-source-assets");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(sp_dir.join("cv2/data")).unwrap();
+        fs::create_dir_all(sp_dir.join("cv2/__pycache__")).unwrap();
+
+        let entry = app_dir.join("app.py");
+        fs::write(&entry, "X = 1\n").unwrap();
+        fs::write(sp_dir.join("cv2/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("cv2/config.py"), "BINARIES_PATHS = []\n").unwrap();
+        fs::write(
+            sp_dir.join("cv2/config-3.py"),
+            "PYTHON_EXTENSIONS_PATHS = []\n",
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("cv2/config-3.12.py"),
+            "PYTHON_EXTENSIONS_PATHS = []\n",
+        )
+        .unwrap();
+        fs::write(sp_dir.join("cv2/version.py"), "ci_build = False\n").unwrap();
+        fs::write(sp_dir.join("cv2/config-3.pyc"), b"pyc").unwrap();
+        fs::write(sp_dir.join("cv2/__pycache__/config.py"), "").unwrap();
+        fs::write(sp_dir.join("cv2/cv2.pyd"), b"not-a-pe").unwrap();
+        fs::write(sp_dir.join("cv2/data/haarcascade.xml"), "<xml/>").unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec!["cv2".into()],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+
+        assert!(res.triggered_rules.iter().any(|r| r == "opencv"));
+        let assets: BTreeSet<&str> = res.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        assert!(assets.contains("cv2/config.py"));
+        assert!(assets.contains("cv2/config-3.py"));
+        assert!(assets.contains("cv2/config-3.12.py"));
+        assert!(assets.contains("cv2/cv2.pyd"));
+        assert!(assets.contains("cv2/data/haarcascade.xml"));
+        assert!(!assets.contains("cv2/__init__.py"));
+        assert!(!assets.contains("cv2/version.py"));
+        assert!(!assets.contains("cv2/config-3.pyc"));
+        assert!(!assets.contains("cv2/__pycache__/config.py"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

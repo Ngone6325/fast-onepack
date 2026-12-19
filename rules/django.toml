@@ -1,0 +1,4 @@
+name = "django"
+triggers = ["django"]
+include_packages = ["django"]
+include_dist_info = ["Django", "asgiref", "sqlparse"]

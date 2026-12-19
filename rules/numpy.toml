@@ -19,7 +19,7 @@ exclude_modules = [
     "numpy.matrixlib.tests",
     "numpy.polynomial.tests",
     "numpy.random.tests",
-    "numpy.testing",
+    "numpy.testing.tests",
     "numpy.typing.tests",
 ]
 exclude_asset_prefixes = [
@@ -40,6 +40,6 @@ exclude_asset_prefixes = [
     "numpy/matrixlib/tests/",
     "numpy/polynomial/tests/",
     "numpy/random/tests/",
-    "numpy/testing/",
+    "numpy/testing/tests/",
     "numpy/typing/tests/",
 ]
