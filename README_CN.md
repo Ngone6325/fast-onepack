@@ -25,7 +25,7 @@
   - `--splash <PATH>`：Windows 原生启动闪屏（`.bmp`/`.png`/`.jpg`，内置 Win32 + GDI+ 零额外依赖；业务就绪后可调用 `_fast_onepack.close_splash()` 关闭，退出自动关闭，自动跳过 `--multiprocessing-fork` 子进程）；
   - `--file-version` / `--product-version` / `--file-description` / `--company-name` / `--product-name` / `--copyright`：写入 Windows `VS_VERSIONINFO` 文件属性详细信息；
   - `--macos-bundle` / `--bundle-id`：生成 macOS `.app` bundle（macOS 目标配合 `--windowed` 时自动启用）；
-  - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 自动通过 `exclude_asset_prefixes` 裁剪开发/文档目录（`metatypes/`、`typesystems/`、`include/`、`glue/`、`doc/`、`bindings/`）。
+  - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 默认结合 `exclude_asset_prefixes` 与 `goblin` 动态库依赖闭包做**按需模块裁剪**（`PySide6` 纯 `QtWidgets` 单文件由 `85.13 MiB` 压至 `31.61 MiB`）；可通过 `--keep-all-qt`、`--keep-translations`、`--keep-opengl-sw` 按需保留。
 
 ## 常用命令
 

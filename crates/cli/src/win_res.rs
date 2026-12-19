@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 /// Version metadata embedded into Windows PE `RT_VERSION` (`VS_VERSIONINFO`) resources.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub struct VersionInfo {
     pub file_version: String,
@@ -17,6 +18,7 @@ pub struct VersionInfo {
     pub legal_copyright: String,
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl VersionInfo {
     pub fn is_empty(&self) -> bool {
         self.file_version.is_empty()
@@ -29,6 +31,7 @@ impl VersionInfo {
 }
 
 /// Parsed icon payload ready for `UpdateResourceW` (`RT_ICON` entries + `RT_GROUP_ICON` directory).
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone)]
 pub struct IconResources {
     pub images: Vec<(u16, Vec<u8>)>,
@@ -36,6 +39,7 @@ pub struct IconResources {
 }
 
 /// Parse a Windows `.ico` file into individual `RT_ICON` blobs and a matching `RT_GROUP_ICON` block.
+#[cfg(any(windows, test))]
 pub fn build_icon_resources(ico_bytes: &[u8]) -> Result<IconResources> {
     if ico_bytes.len() < 6 {
         bail!("invalid .ico file: smaller than 6-byte ICONDIR header");
@@ -87,6 +91,7 @@ pub fn build_icon_resources(ico_bytes: &[u8]) -> Result<IconResources> {
 }
 
 /// Parse a dotted version string like `"1.2.3"` or `"1.2.3.4"` into 4 `u16` components.
+#[cfg(any(windows, test))]
 pub fn parse_version_quad(raw: &str) -> [u16; 4] {
     let mut parts = [0u16; 4];
     for (slot, seg) in parts.iter_mut().zip(raw.split('.')) {
@@ -96,6 +101,7 @@ pub fn parse_version_quad(raw: &str) -> [u16; 4] {
     parts
 }
 
+#[cfg(any(windows, test))]
 fn push_utf16_nul(buf: &mut Vec<u8>, s: &str) {
     for unit in s.encode_utf16() {
         buf.extend_from_slice(&unit.to_le_bytes());
@@ -103,12 +109,14 @@ fn push_utf16_nul(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&0u16.to_le_bytes());
 }
 
+#[cfg(any(windows, test))]
 fn pad4(buf: &mut Vec<u8>) {
     while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }
 
+#[cfg(any(windows, test))]
 fn begin_ver_block(buf: &mut Vec<u8>, w_value_len: u16, w_type: u16, key: &str) -> usize {
     pad4(buf);
     let start = buf.len();
@@ -120,12 +128,14 @@ fn begin_ver_block(buf: &mut Vec<u8>, w_value_len: u16, w_type: u16, key: &str) 
     start
 }
 
+#[cfg(any(windows, test))]
 fn end_ver_block(buf: &mut [u8], start: usize) {
     let len = (buf.len() - start) as u16;
     buf[start..start + 2].copy_from_slice(&len.to_le_bytes());
 }
 
 /// Build a binary Win32 `VS_VERSIONINFO` resource payload (`RT_VERSION`, ID 1).
+#[cfg(any(windows, test))]
 pub fn build_version_info_resource(info: &VersionInfo) -> Vec<u8> {
     let fv = parse_version_quad(if info.file_version.is_empty() {
         "0.1.0.0"

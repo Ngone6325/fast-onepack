@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use fast_onepack_analyzer::{AnalyzeRequest, PythonModuleFile, analyze_project};
+use fast_onepack_analyzer::{AnalyzeRequest, PythonModuleFile, QtTrimOptions, analyze_project};
 use fast_onepack_archive::{
     ArchiveReader, Codec, DEFAULT_ZSTD_LEVEL, EntryKind, EntrypointKind, InputEntry, InputSource,
     Manifest, PackMode, write_archive,
@@ -167,6 +167,15 @@ struct BuildArgs {
     /// Disable import-aware pruning of optional stdlib native/GUI libraries (sqlite3/xml/tkinter).
     #[arg(long)]
     keep_all_stdlib: bool,
+    /// Disable on-demand Qt (`PySide6`/`PyQt6`) module, plugin, QML, and resource pruning.
+    #[arg(long)]
+    keep_all_qt: bool,
+    /// Retain Qt `translations/*.qm` localization files when pruning `PySide6`/`PyQt6`.
+    #[arg(long)]
+    keep_translations: bool,
+    /// Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6`/`PyQt6`.
+    #[arg(long)]
+    keep_opengl_sw: bool,
     /// Hide console window on Windows (uses `fast-onepack-stubw.exe` GUI subsystem launcher).
     #[arg(long, visible_aliases = ["noconsole", "gui"], conflicts_with = "console")]
     windowed: bool,
@@ -440,6 +449,11 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         exclude_modules: args.exclude_modules,
         include_packages: args.include_packages,
         rule_files: args.rule_files,
+        qt_trim: QtTrimOptions {
+            keep_all: args.keep_all_qt,
+            keep_translations: args.keep_translations,
+            keep_opengl_sw: args.keep_opengl_sw,
+        },
     })
     .context("dependency analysis failed")?;
     let d_an = t_an.elapsed();
@@ -758,6 +772,12 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         println!(
             "  triggered rules : {}",
             analysis.triggered_rules.join(", ")
+        );
+    }
+    if !analysis.qt_pruned_summary.is_empty() {
+        println!(
+            "  qt pruning      : {}",
+            analysis.qt_pruned_summary.join("; ")
         );
     }
     println!(

@@ -53,6 +53,9 @@ fast-onepack inspect dist/demo-api.exe
 - `--add-data SRC=DEST`: Repeatable flag to bundle extra data files or directories into `site/` (accessible via `Path(__file__).resolve().parent / "DEST"`).
 - `--entry-kind`: Auto-detected (`asgi` if `--entry` contains `:`, otherwise `script`). Can still be forced to `asgi`, `script`, or `module`.
 - `--keep-all-stdlib`: Disable import-aware pruning of `sqlite3`, `xml`/`pyexpat`, and `tkinter`/Tcl/Tk.
+- `--keep-all-qt`: Disable on-demand `goblin` dependency-closure pruning of `PySide6` / `PyQt6`.
+- `--keep-translations`: Retain Qt `translations/*.qm` files when pruning `PySide6` / `PyQt6`.
+- `--keep-opengl-sw`: Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6` / `PyQt6`.
 - `--extra-bin PATH`: Copy companion executables beside the output binary.
 
 ## License

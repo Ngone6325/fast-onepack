@@ -1,6 +1,9 @@
 pub mod imports;
 pub mod native;
+pub mod qt;
 pub mod rules;
+
+pub use qt::QtTrimOptions;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -38,6 +41,7 @@ pub struct AnalyzeRequest {
     pub exclude_modules: Vec<String>,
     pub include_packages: Vec<String>,
     pub rule_files: Vec<PathBuf>,
+    pub qt_trim: QtTrimOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +70,7 @@ pub struct AnalysisResult {
     pub triggered_rules: Vec<String>,
     pub visited_top_levels: Vec<String>,
     pub unresolved_native_deps: Vec<(String, String)>,
+    pub qt_pruned_summary: Vec<String>,
 }
 
 const DEFAULT_EXCLUDES: &[&str] = &[
@@ -229,6 +234,8 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
     let mut parsed_cache: HashMap<PathBuf, Vec<crate::imports::ImportStatement>> = HashMap::new();
 
     let mut visited_top_levels: BTreeSet<String> = BTreeSet::new();
+    let mut qt_imported_modules: BTreeSet<String> = BTreeSet::new();
+    let mut qt_wildcards: BTreeSet<String> = BTreeSet::new();
     let mut collected_packages: BTreeSet<String> = BTreeSet::new();
 
     // Worklist loop: discover imports + fire declarative rules + collect whole packages.
@@ -310,10 +317,25 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                     .collect();
 
             for (mod_name, is_pkg, path, stmts) in parsed_batch {
+                // Ignore internal imports inside `PySide6`/`PyQt6` (e.g. `scripts/qml.py`) so only
+                // Qt submodules referenced by the app or its dependencies drive Qt pruning.
+                let is_qt_internal = mod_name == "PySide6"
+                    || mod_name.starts_with("PySide6.")
+                    || mod_name == "PyQt6"
+                    || mod_name.starts_with("PyQt6.");
                 for stmt in &stmts {
+                    if !is_qt_internal
+                        && stmt.names.iter().any(|n| n == "*")
+                        && (stmt.module == "PySide6" || stmt.module == "PyQt6")
+                    {
+                        qt_wildcards.insert(stmt.module.clone());
+                    }
                     for target in resolve_import_targets(stmt, &mod_name, is_pkg) {
                         if let Some(top) = target.split('.').next() {
                             visited_top_levels.insert(top.to_string());
+                        }
+                        if !is_qt_internal {
+                            qt_imported_modules.insert(target.clone());
                         }
                         if index.modules.contains_key(&target) {
                             enqueue_module(&target, &mut seen_imports, &mut queue);
@@ -402,6 +424,26 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
     // 5. Collect matching `*.dist-info` metadata directories (needed for importlib.metadata.version()).
     collect_dist_info(&site_dirs, &dist_info_prefixes, &mut assets_map);
 
+    // 5b. On-demand dependency-closure pruning for PySide6 / PyQt6 bundles.
+    let mut qt_pruned_summary = Vec::new();
+    for (rule_name, pkg_name) in [("pyside6", "PySide6"), ("pyqt6", "PyQt6")] {
+        if triggered_rules.contains(rule_name) {
+            let explicit = req.include_packages.iter().any(|p| p == pkg_name);
+            let has_wildcard = qt_wildcards.contains(pkg_name);
+            let (removed, kept) = qt::prune_qt_assets(
+                pkg_name,
+                &qt_imported_modules,
+                has_wildcard,
+                explicit,
+                req.qt_trim,
+                &mut assets_map,
+            );
+            if removed > 0 {
+                qt_pruned_summary.push(format!("{pkg_name}: kept {kept}, pruned {removed}"));
+            }
+        }
+    }
+
     // 6. Scan native binaries with goblin in parallel for non-system library deps.
     let native_files: Vec<SiteAssetFile> = assets_map
         .values()
@@ -436,6 +478,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         triggered_rules: triggered_rules.into_iter().collect(),
         visited_top_levels: visited_top_levels.into_iter().collect(),
         unresolved_native_deps,
+        qt_pruned_summary,
     })
 }
 
@@ -811,6 +854,7 @@ mod tests {
             exclude_modules: vec![],
             include_packages: vec![],
             rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
         })
         .unwrap();
 
@@ -853,6 +897,7 @@ mod tests {
             exclude_modules: vec![],
             include_packages: vec![],
             rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
         })
         .unwrap();
 
@@ -903,6 +948,7 @@ mod tests {
             exclude_modules: vec![],
             include_packages: vec![],
             rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
         })
         .unwrap();
 

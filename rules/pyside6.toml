@@ -11,4 +11,7 @@ exclude_asset_prefixes = [
     "PySide6/Qt/metatypes/",
     "PySide6/Qt/include/",
     "PySide6/Qt/doc/",
+    "shiboken6/include/",
+    "shiboken6/typesystems/",
+    "shiboken6/doc/",
 ]
