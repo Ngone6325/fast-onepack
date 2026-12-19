@@ -388,4 +388,55 @@ def fn():
             vec!["app.utils", "app.utils.x"]
         );
     }
+
+    #[test]
+    fn parses_raw_fstring_and_line_continuation_imports() {
+        let src = r#"
+s1 = r"import fake_raw"
+s2 = f"""from fake_fstr import nope"""
+from pkg.sub \
+    import alpha as a, beta
+"#;
+        let imports = parse_imports(src);
+        assert!(!imports.iter().any(|i| i.module.contains("fake")));
+        assert!(
+            imports
+                .iter()
+                .any(|i| i.module == "pkg.sub" && i.names == ["alpha", "beta"])
+        );
+    }
+
+    #[test]
+    fn handles_semicolon_inline_and_try_except_imports() {
+        let src = r#"
+try: import uvloop
+except ImportError: import asyncio; import selectors
+def f(): return x.import_thing
+"#;
+        let imports = parse_imports(src);
+        assert!(imports.iter().any(|i| i.module == "uvloop"));
+        assert!(imports.iter().any(|i| i.module == "asyncio"));
+        assert!(imports.iter().any(|i| i.module == "selectors"));
+        assert!(!imports.iter().any(|i| i.module.contains("import_thing")));
+    }
+
+    #[test]
+    fn resolves_package_relative_import_and_star_import() {
+        let rel_pkg = ImportStatement {
+            relative_level: 1,
+            module: String::new(),
+            names: vec!["sub".into(), "*".into()],
+        };
+        assert_eq!(
+            resolve_import_targets(&rel_pkg, "mypkg", true),
+            vec!["mypkg", "mypkg.sub"]
+        );
+
+        let too_high = ImportStatement {
+            relative_level: 5,
+            module: "oops".into(),
+            names: vec![],
+        };
+        assert!(resolve_import_targets(&too_high, "a.b", false).is_empty());
+    }
 }

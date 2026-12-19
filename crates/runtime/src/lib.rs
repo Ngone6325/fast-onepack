@@ -45,7 +45,7 @@ pub enum RuntimeError {
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;
 
-/// Supported packaging target triples (Windows + Linux).
+/// Supported packaging target triples (Windows, Linux, and macOS).
 pub fn host_target() -> Result<&'static str> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     return Ok("x86_64-pc-windows-msvc");
@@ -53,10 +53,16 @@ pub fn host_target() -> Result<&'static str> {
     return Ok("x86_64-unknown-linux-gnu");
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     return Ok("aarch64-unknown-linux-gnu");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return Ok("aarch64-apple-darwin");
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    return Ok("x86_64-apple-darwin");
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
     )))]
     return Err(RuntimeError::UnsupportedTarget(format!(
         "{}-{}",
@@ -68,7 +74,11 @@ pub fn host_target() -> Result<&'static str> {
 pub fn is_supported_target(target: &str) -> bool {
     matches!(
         target,
-        "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+        "x86_64-pc-windows-msvc"
+            | "x86_64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-gnu"
+            | "aarch64-apple-darwin"
+            | "x86_64-apple-darwin"
     )
 }
 
@@ -1411,5 +1421,146 @@ mod tests {
             "python.exe",
             default_trim
         ));
+    }
+
+    #[test]
+    fn supported_targets_include_windows_linux_and_macos() {
+        for target in [
+            "x86_64-pc-windows-msvc",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+        ] {
+            assert!(is_supported_target(target), "expected supported: {target}");
+        }
+        assert!(!is_supported_target("wasm32-unknown-unknown"));
+        assert!(host_target().is_ok());
+
+        for name in [
+            "cpython-3.11.18+20261215-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+            "cpython-3.13.18+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz",
+            "cpython-3.12.16+20261215-x86_64-apple-darwin-install_only_stripped.tar.gz",
+        ] {
+            assert!(parse_pbs_filename(name).is_some(), "failed to parse {name}");
+        }
+    }
+
+    #[test]
+    fn embedded_trim_drops_python_exe_and_preserves_runtime_libs() {
+        let trim = RuntimeTrimOptions::default();
+        assert!(should_trim_runtime_path_embedded("python.exe", trim));
+        assert!(should_trim_runtime_path_embedded("pythonw.exe", trim));
+        assert!(should_trim_runtime_path_embedded("bin/python3", trim));
+        assert!(should_trim_runtime_path_embedded("bin/python3.12", trim));
+        assert!(should_trim_runtime_path_embedded("DLLs/sqlite3.dll", trim));
+        assert!(should_trim_runtime_path_embedded(
+            "lib/libsqlite3.so.0",
+            trim
+        ));
+        assert!(!should_trim_runtime_path_embedded("python312.dll", trim));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/libpython3.12.so.1.0",
+            trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/libpython3.12.dylib",
+            trim
+        ));
+        assert!(!should_trim_runtime_path_embedded("DLLs/_ssl.pyd", trim));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/python3.12/lib-dynload/_ssl.cpython-312-aarch64-linux-gnu.so",
+            trim
+        ));
+    }
+
+    #[test]
+    fn major_minor_compact_and_stdlib_paths_per_platform() {
+        let win = ResolvedRuntime {
+            python_version: "3.12.16".into(),
+            release_tag: "20261215".into(),
+            target: "x86_64-pc-windows-msvc".into(),
+            root_dir: PathBuf::from("rt"),
+            python_rel_exe: "python.exe".into(),
+        };
+        assert_eq!(win.major_minor(), "3.12");
+        assert_eq!(win.compact_version(), "312");
+        assert_eq!(win.stdlib_zip_rel_path(), "python312.zip");
+        assert_eq!(win.stdlib_dir(), PathBuf::from("rt").join("Lib"));
+
+        let mac = ResolvedRuntime {
+            target: "aarch64-apple-darwin".into(),
+            python_rel_exe: "bin/python3".into(),
+            ..win
+        };
+        assert_eq!(mac.stdlib_zip_rel_path(), "lib/python312.zip");
+        assert_eq!(
+            mac.stdlib_dir(),
+            PathBuf::from("rt").join("lib").join("python3.12")
+        );
+    }
+
+    #[test]
+    fn decode_base64_valid_and_invalid() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64("YWJj\nZA==").unwrap(), b"abcd");
+        assert!(decode_base64("invalid!@#").is_err());
+    }
+
+    #[test]
+    fn find_cached_runtime_prefers_latest_matching_tag_and_exact_version() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-rt-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for dir in ["3.12.10+20260101", "3.12.16+20261215", "3.13.1+20261215"] {
+            let p = tmp.join(dir);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join(".ready"), b"ok").unwrap();
+        }
+        let latest = find_cached_runtime(&tmp, "3.12", None, "x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(latest.python_version, "3.12.16");
+        assert_eq!(latest.release_tag, "20261215");
+
+        let pinned =
+            find_cached_runtime(&tmp, "3.12", Some("20260101"), "x86_64-unknown-linux-gnu")
+                .unwrap();
+        assert_eq!(pinned.python_version, "3.12.10");
+
+        let exact = find_cached_runtime(&tmp, "3.13.1", None, "x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(exact.python_version, "3.13.1");
+
+        assert!(find_cached_runtime(&tmp, "3.11", None, "x86_64-unknown-linux-gnu").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_runtime_entries_embedded_filters_bloat_and_sorts() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-rt-collect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for rel in [
+            "python.exe",
+            "pythonw.exe",
+            "python312.dll",
+            "DLLs/sqlite3.dll",
+            "DLLs/_ssl.pyd",
+            "Lib/os.py",
+            "include/Python.h",
+        ] {
+            let p = tmp.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"dummy").unwrap();
+        }
+        let rt = ResolvedRuntime {
+            python_version: "3.12.16".into(),
+            release_tag: "20261215".into(),
+            target: "x86_64-pc-windows-msvc".into(),
+            root_dir: tmp.clone(),
+            python_rel_exe: "python.exe".into(),
+        };
+        let entries = collect_runtime_entries_embedded(&rt, RuntimeTrimOptions::default()).unwrap();
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["DLLs/_ssl.pyd", "python312.dll"]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

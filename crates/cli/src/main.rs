@@ -428,11 +428,7 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         inputs.push(entry);
     }
 
-    let uvicorn_options = if args.workers > 1 {
-        vec!["--workers".to_string(), args.workers.to_string()]
-    } else {
-        Vec::new()
-    };
+    let uvicorn_options = build_uvicorn_options(args.workers);
 
     let manifest_template = Manifest {
         format_version: 1,
@@ -457,20 +453,8 @@ fn cmd_build(args: BuildArgs) -> Result<()> {
         app_name.clone()
     };
 
-    let runtime_trim = if args.keep_all_stdlib {
-        RuntimeTrimOptions::keep_all()
-    } else {
-        RuntimeTrimOptions {
-            keep_sqlite: analysis
-                .visited_top_levels
-                .iter()
-                .any(|m| m == "sqlite3" || m == "_sqlite3" || m == "aiosqlite"),
-            keep_xml: analysis
-                .visited_top_levels
-                .iter()
-                .any(|m| m == "xml" || m == "pyexpat" || m == "plistlib" || m == "lxml"),
-        }
-    };
+    let runtime_trim =
+        compute_runtime_trim_options(args.keep_all_stdlib, &analysis.visited_top_levels);
 
     let final_output = match pack_mode {
         PackMode::Onefile => {
@@ -751,4 +735,88 @@ fn path_size_bytes(path: &Path) -> u64 {
         .filter(|e| e.file_type().is_file())
         .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
         .sum()
+}
+
+fn compute_runtime_trim_options(
+    keep_all_stdlib: bool,
+    visited_top_levels: &[String],
+) -> RuntimeTrimOptions {
+    if keep_all_stdlib {
+        RuntimeTrimOptions::keep_all()
+    } else {
+        RuntimeTrimOptions {
+            keep_sqlite: visited_top_levels
+                .iter()
+                .any(|m| m == "sqlite3" || m == "_sqlite3" || m == "aiosqlite"),
+            keep_xml: visited_top_levels
+                .iter()
+                .any(|m| m == "xml" || m == "pyexpat" || m == "plistlib" || m == "lxml"),
+        }
+    }
+}
+
+fn build_uvicorn_options(workers: u16) -> Vec<String> {
+    if workers > 1 {
+        vec!["--workers".to_string(), workers.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_runtime_trim_options_tracks_sqlite_and_xml() {
+        let none = compute_runtime_trim_options(false, &["fastapi".into(), "pydantic".into()]);
+        assert!(!none.keep_sqlite);
+        assert!(!none.keep_xml);
+
+        let both = compute_runtime_trim_options(false, &["aiosqlite".into(), "lxml".into()]);
+        assert!(both.keep_sqlite);
+        assert!(both.keep_xml);
+
+        let forced = compute_runtime_trim_options(true, &[]);
+        assert!(forced.keep_sqlite);
+        assert!(forced.keep_xml);
+    }
+
+    #[test]
+    fn build_uvicorn_options_sets_workers_only_above_one() {
+        assert!(build_uvicorn_options(1).is_empty());
+        assert_eq!(build_uvicorn_options(4), vec!["--workers", "4"]);
+    }
+
+    #[test]
+    fn find_venv_python_exe_checks_windows_and_posix_paths() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-cli-venv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let posix_py = tmp.join("bin").join("python3");
+        fs::create_dir_all(posix_py.parent().unwrap()).unwrap();
+        fs::write(&posix_py, b"").unwrap();
+        assert_eq!(find_venv_python_exe(&tmp), Some(posix_py));
+
+        let win_py = tmp.join("Scripts").join("python.exe");
+        fs::create_dir_all(win_py.parent().unwrap()).unwrap();
+        fs::write(&win_py, b"").unwrap();
+        assert_eq!(find_venv_python_exe(&tmp), Some(win_py));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn path_size_bytes_handles_file_and_directory() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-cli-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let f1 = tmp.join("a.bin");
+        let f2 = tmp.join("b.bin");
+        fs::write(&f1, vec![0u8; 100]).unwrap();
+        fs::write(&f2, vec![1u8; 50]).unwrap();
+        assert_eq!(path_size_bytes(&f1), 100);
+        assert_eq!(path_size_bytes(&tmp), 150);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

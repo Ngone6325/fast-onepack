@@ -665,3 +665,119 @@ fn is_native_ext(rel_or_name: &str) -> bool {
 fn is_exec_asset(rel_or_name: &str) -> bool {
     is_native_ext(rel_or_name) || rel_or_name.to_ascii_lowercase().ends_with(".exe")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("fast-onepack-an-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn find_site_packages_windows_and_linux_layouts() {
+        let tmp = temp_dir("sp");
+        let win_venv = tmp.join("win");
+        let win_sp = win_venv.join("Lib").join("site-packages");
+        fs::create_dir_all(&win_sp).unwrap();
+        assert_eq!(find_site_packages(&win_venv), vec![win_sp]);
+
+        let nix_venv = tmp.join("nix");
+        let nix_sp = nix_venv
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages");
+        fs::create_dir_all(&nix_sp).unwrap();
+        assert_eq!(find_site_packages(&nix_venv), vec![nix_sp.clone()]);
+
+        assert_eq!(find_site_packages(&nix_sp), vec![nix_sp]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn analyze_project_discovers_transitive_user_modules_and_excludes_dev() {
+        let tmp = temp_dir("graph");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(sp_dir.join("pytest")).unwrap();
+        fs::create_dir_all(sp_dir.join("sqlite3")).unwrap();
+
+        let entry = app_dir.join("main.py");
+        fs::write(&entry, "import helper\nimport pytest\nimport sqlite3\n").unwrap();
+        fs::write(app_dir.join("helper.py"), "VALUE = 1\n").unwrap();
+        fs::write(sp_dir.join("pytest/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("sqlite3/__init__.py"), "").unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "main".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+        })
+        .unwrap();
+
+        let mod_names: BTreeSet<String> = res.modules.into_iter().map(|m| m.module_name).collect();
+        assert!(mod_names.contains("main"));
+        assert!(mod_names.contains("helper"));
+        assert!(mod_names.contains("sqlite3"));
+        assert!(!mod_names.contains("pytest"));
+        assert!(res.visited_top_levels.iter().any(|t| t == "sqlite3"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn analyze_project_triggers_rules_collects_dist_info_and_native_assets() {
+        let tmp = temp_dir("rules");
+        let app_dir = tmp.join("app_src");
+        let sp_dir = tmp.join("site-packages");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(sp_dir.join("fast_gmssld")).unwrap();
+        fs::create_dir_all(sp_dir.join("fast_gmssld-0.3.0.dist-info")).unwrap();
+
+        let entry = app_dir.join("svc.py");
+        fs::write(&entry, "import fast_gmssld\n").unwrap();
+        fs::write(sp_dir.join("fast_gmssld/__init__.py"), "").unwrap();
+        fs::write(sp_dir.join("fast_gmssld/_fast_gmssld.pyd"), b"not-a-pe").unwrap();
+        fs::write(
+            sp_dir.join("fast_gmssld-0.3.0.dist-info/METADATA"),
+            "Name: fast-gmssld\nVersion: 0.3.0\n",
+        )
+        .unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "svc".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp_dir],
+            extra_src_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+        })
+        .unwrap();
+
+        assert!(res.triggered_rules.iter().any(|r| r == "fast_gmssld"));
+        assert!(
+            res.assets
+                .iter()
+                .any(|a| a.is_native && a.rel_path == "fast_gmssld/_fast_gmssld.pyd")
+        );
+        assert!(
+            res.assets
+                .iter()
+                .any(|a| !a.is_native && a.rel_path == "fast_gmssld-0.3.0.dist-info/METADATA")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

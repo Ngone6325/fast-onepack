@@ -5,66 +5,114 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-test:
+  rust:
+    name: Rust (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
-
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-
-      - name: Run unit tests
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Rust unit tests
         run: cargo test --workspace
-
       - name: Build release binaries
         run: cargo build --workspace --release
 
+  smoke:
+    name: Smoke Python ${{ matrix.python-version }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
-
-      - name: End-to-end FastAPI + Pydantic smoke test (Linux)
-        if: runner.os == 'Linux'
+          python-version: ${{ matrix.python-version }}
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: End-to-end FastAPI + Pydantic smoke test (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          uv venv .venv --python 3.12
-          uv pip install --python .venv/bin/python fastapi uvicorn pydantic
+          uv venv --clear .venv-ci --python "${{ matrix.python-version }}"
+          uv pip install --python .venv-ci/bin/python fastapi uvicorn pydantic
           ./target/release/fast-onepack build examples/fastapi_demo/app.py \
-            --entry app:app --venv .venv --mode onefile --name demo-api --port 18081
+            --entry app:app --venv .venv-ci --mode onefile --name demo-api --port 18081
           ./dist/demo-api --port 18081 --workers 2 &
           PID=$!
-          sleep 4
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:18081/health; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo ""
           curl -sf http://127.0.0.1:18081/health
+          echo ""
           curl -sf -X POST http://127.0.0.1:18081/items \
             -H "Content-Type: application/json" \
             -d '{"name":"widget","price":9.9,"tags":["rust","fastapi"]}'
-          kill $PID
-          wait $PID || true
-
+          echo ""
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:18081/items \
+            -H "Content-Type: application/json" \
+            -d '{"name":"","price":-1}')
+          test "$STATUS" = "422"
+          kill "$PID" || true
+          wait "$PID" || true
       - name: End-to-end FastAPI + Pydantic smoke test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          uv venv .venv --python 3.12
-          uv pip install --python .venv\Scripts\python.exe fastapi uvicorn pydantic
+          uv venv --clear .venv-ci --python "${{ matrix.python-version }}"
+          uv pip install --python .venv-ci\Scripts\python.exe fastapi uvicorn pydantic
           .\target\release\fast-onepack.exe build examples/fastapi_demo/app.py `
-            --entry app:app --venv .venv --mode onefile --name demo-api --port 18081
+            --entry app:app --venv .venv-ci --mode onefile --name demo-api --port 18081
           $proc = Start-Process -FilePath .\dist\demo-api.exe -ArgumentList "--port","18081","--workers","2" -PassThru
           try {
-            Start-Sleep -Seconds 4
-            Invoke-RestMethod -Uri http://127.0.0.1:18081/health
-            Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18081/items `
+            $ok = $false
+            for ($i = 0; $i -lt 100; $i++) {
+              try {
+                $h = Invoke-RestMethod -Uri http://127.0.0.1:18081/health -TimeoutSec 1
+                Write-Host ($h | ConvertTo-Json -Compress)
+                $ok = $true
+                break
+              } catch {
+                if ($proc.HasExited) { break }
+                Start-Sleep -Milliseconds 150
+              }
+            }
+            if (-not $ok) { throw "demo-api did not become ready" }
+            $created = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18081/items `
               -ContentType "application/json" `
               -Body '{"name":"widget","price":9.9,"tags":["rust","fastapi"]}'
+            Write-Host ($created | ConvertTo-Json -Compress)
+            $code = 0
+            try {
+              Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18081/items `
+                -ContentType "application/json" `
+                -Body '{"name":"","price":-1}' | Out-Null
+            } catch {
+              $code = [int]$_.Exception.Response.StatusCode
+            }
+            if ($code -ne 422) { throw "Expected HTTP 422, got $code" }
           } finally {
             taskkill /T /F /PID $proc.Id 2>$null | Out-Null
           }

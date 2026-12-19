@@ -744,4 +744,256 @@ mod tests {
         assert!(validate_relative_path("a\\b").is_err());
         assert!(validate_relative_path("Lib/site-packages/ok.py").is_ok());
     }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("fast-onepack-arch-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_manifest() -> Manifest {
+        Manifest {
+            format_version: 1,
+            app_name: "demo".into(),
+            mode: PackMode::Onefile,
+            target: "x86_64-pc-windows-msvc".into(),
+            python_version: "3.12.16".into(),
+            python_rel_exe: "python.exe".into(),
+            runtime_hash: String::new(),
+            extract_hash: String::new(),
+            entry_kind: EntrypointKind::Asgi,
+            entry: "app:app".into(),
+            default_host: "127.0.0.1".into(),
+            default_port: 8000,
+            uvicorn_options: vec![],
+            entries: vec![],
+        }
+    }
+
+    #[test]
+    fn codec_selection_raw_zlib_zstd_roundtrip() {
+        let tmp = temp_dir("codecs");
+        let out = tmp.join("all_codecs.fopk");
+        let raw_small = b"tiny".to_vec();
+        let zstd_payload = b"zstd-repeated-block-".repeat(120);
+        let zlib_payload = b"zlib-repeated-block-".repeat(120);
+        let inputs = vec![
+            InputEntry {
+                path: "small.bin".into(),
+                kind: EntryKind::Data,
+                codec_hint: Codec::Zstd,
+                source: InputSource::Bytes(raw_small.clone()),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            },
+            InputEntry {
+                path: "big.zst".into(),
+                kind: EntryKind::Runtime,
+                codec_hint: Codec::Zstd,
+                source: InputSource::Bytes(zstd_payload.clone()),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            },
+            InputEntry {
+                path: "mod.pyc".into(),
+                kind: EntryKind::Bytecode,
+                codec_hint: Codec::Zlib,
+                source: InputSource::Bytes(zlib_payload.clone()),
+                executable: false,
+                module_name: Some("mod".into()),
+                is_package: false,
+                rel_py_path: Some("mod.py".into()),
+            },
+        ];
+
+        write_archive(&out, None, sample_manifest(), inputs, 3).unwrap();
+        let reader = ArchiveReader::open(&out).unwrap();
+        assert_eq!(reader.archive_start_offset(), 0);
+
+        let small = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == "small.bin")
+            .unwrap();
+        assert_eq!(small.codec, Codec::Raw);
+        assert_eq!(reader.read_entry(small).unwrap(), raw_small);
+
+        let zst = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == "big.zst")
+            .unwrap();
+        assert_eq!(zst.codec, Codec::Zstd);
+        assert!(zst.compressed_len < zst.uncompressed_len);
+
+        let zlb = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == "mod.pyc")
+            .unwrap();
+        assert_eq!(zlb.codec, Codec::Zlib);
+        assert!(zlb.compressed_len < zlb.uncompressed_len);
+
+        let mut fh = File::open(&out).unwrap();
+        assert_eq!(
+            reader.read_entry_with_file(&mut fh, zst).unwrap(),
+            zstd_payload
+        );
+        assert_eq!(
+            reader.read_entry_with_file(&mut fh, zlb).unwrap(),
+            zlib_payload
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hashes_separate_runtime_and_extract_and_ignore_bytecode_changes() {
+        let tmp = temp_dir("hashes");
+        let a = tmp.join("a.fopk");
+        let b = tmp.join("b.fopk");
+        let c = tmp.join("c.fopk");
+
+        let mk_inputs = |rt: &[u8], native: &[u8], pyc: &[u8]| {
+            vec![
+                InputEntry {
+                    path: "rt.dll".into(),
+                    kind: EntryKind::Runtime,
+                    codec_hint: Codec::Raw,
+                    source: InputSource::Bytes(rt.to_vec()),
+                    executable: true,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+                InputEntry {
+                    path: "ext.pyd".into(),
+                    kind: EntryKind::Native,
+                    codec_hint: Codec::Raw,
+                    source: InputSource::Bytes(native.to_vec()),
+                    executable: true,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+                InputEntry {
+                    path: "app.pyc".into(),
+                    kind: EntryKind::Bytecode,
+                    codec_hint: Codec::Raw,
+                    source: InputSource::Bytes(pyc.to_vec()),
+                    executable: false,
+                    module_name: Some("app".into()),
+                    is_package: false,
+                    rel_py_path: Some("app.py".into()),
+                },
+            ]
+        };
+
+        let ma = write_archive(
+            &a,
+            None,
+            sample_manifest(),
+            mk_inputs(b"R1", b"N1", b"P1"),
+            3,
+        )
+        .unwrap();
+        let mb = write_archive(
+            &b,
+            None,
+            sample_manifest(),
+            mk_inputs(b"R1", b"N1", b"P2"),
+            3,
+        )
+        .unwrap();
+        let mc = write_archive(
+            &c,
+            None,
+            sample_manifest(),
+            mk_inputs(b"R1", b"N2", b"P2"),
+            3,
+        )
+        .unwrap();
+
+        assert_eq!(ma.runtime_hash, mb.runtime_hash);
+        assert_eq!(ma.extract_hash, mb.extract_hash);
+        assert_eq!(mb.runtime_hash, mc.runtime_hash);
+        assert_ne!(mb.extract_hash, mc.extract_hash);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn symlink_entry_preserved_in_manifest_and_hashed() {
+        let tmp = temp_dir("symlink");
+        let a = tmp.join("a.fopk");
+        let b = tmp.join("b.fopk");
+        let mk = |target: &str| {
+            vec![InputEntry {
+                path: "lib/libpython3.12.so".into(),
+                kind: EntryKind::Runtime,
+                codec_hint: Codec::Raw,
+                source: InputSource::Symlink(target.to_string()),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            }]
+        };
+        let ma = write_archive(&a, None, sample_manifest(), mk("libpython3.12.so.1.0"), 3).unwrap();
+        let mb = write_archive(&b, None, sample_manifest(), mk("libpython3.13.so.1.0"), 3).unwrap();
+        assert_eq!(
+            ma.entries[0].symlink_target.as_deref(),
+            Some("libpython3.12.so.1.0")
+        );
+        assert_ne!(ma.runtime_hash, mb.runtime_hash);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn try_open_and_corrupt_footer_handling() {
+        let tmp = temp_dir("footer");
+        let short = tmp.join("short.bin");
+        fs::write(&short, b"abc").unwrap();
+        assert!(ArchiveReader::try_open(&short).unwrap().is_none());
+
+        let plain = tmp.join("plain.bin");
+        fs::write(&plain, vec![0u8; 64]).unwrap();
+        assert!(ArchiveReader::try_open(&plain).unwrap().is_none());
+        assert!(matches!(
+            ArchiveReader::open(&plain),
+            Err(ArchiveError::InvalidFooter)
+        ));
+
+        let corrupt = tmp.join("corrupt.bin");
+        let mut bytes = vec![0u8; 64];
+        bytes[32..40].copy_from_slice(FOOTER_MAGIC);
+        bytes[40..48].copy_from_slice(&10u64.to_le_bytes());
+        bytes[48..56].copy_from_slice(&5u64.to_le_bytes()); // archive_start > manifest_offset
+        bytes[56..64].copy_from_slice(&10u64.to_le_bytes());
+        fs::write(&corrupt, &bytes).unwrap();
+        assert!(matches!(
+            ArchiveReader::open(&corrupt),
+            Err(ArchiveError::CorruptLayout(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_sitecustomize_is_idempotent() {
+        let tmp = temp_dir("sitecustomize");
+        let p1 = ensure_sitecustomize(&tmp).unwrap();
+        assert_eq!(fs::read_to_string(&p1).unwrap(), SITECUSTOMIZE_PY);
+        let p2 = ensure_sitecustomize(&tmp).unwrap();
+        assert_eq!(p1, p2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

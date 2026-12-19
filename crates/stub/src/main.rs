@@ -369,7 +369,27 @@ fn find_libpython_path(runtime_dir: &Path, python_version: &str) -> Result<PathB
         }
         Err(format!("libpython DLL not found: {}", p.display()))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            runtime_dir
+                .join("lib")
+                .join(format!("libpython{maj}.{min}.dylib")),
+            runtime_dir
+                .join("lib")
+                .join(format!("libpython{maj}.{min}.so")),
+        ];
+        for c in candidates {
+            if c.is_file() {
+                return Ok(c);
+            }
+        }
+        Err(format!(
+            "libpython dylib not found in {}/lib",
+            runtime_dir.display()
+        ))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let candidates = [
             runtime_dir
@@ -762,5 +782,46 @@ fn main() -> ExitCode {
             eprintln!("[fast-onepack-stub] fatal: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_wchar_vec_is_null_terminated_and_preserves_unicode() {
+        let w = to_wchar_vec("demo-中文");
+        assert_eq!(w.last().copied(), Some(0));
+        assert!(w.len() >= 8);
+    }
+
+    #[test]
+    fn frozen_struct_sizes_match_cpython_abi() {
+        let ptr_sz = std::mem::size_of::<*const u8>();
+        // On 64-bit, `size: c_int` (4B) + `is_package: c_int` (4B) pack into 8 bytes.
+        assert_eq!(std::mem::size_of::<Frozen312>(), ptr_sz * 2 + 8 + ptr_sz);
+        assert_eq!(std::mem::size_of::<Frozen313>(), ptr_sz * 2 + 8);
+    }
+
+    #[test]
+    fn find_libpython_path_matches_platform_layout() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-stub-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(find_libpython_path(&tmp, "3.12.16").is_err());
+
+        #[cfg(windows)]
+        let expected = tmp.join("python312.dll");
+        #[cfg(target_os = "macos")]
+        let expected = tmp.join("lib").join("libpython3.12.dylib");
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let expected = tmp.join("lib").join("libpython3.12.so.1.0");
+
+        std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        std::fs::write(&expected, b"stub").unwrap();
+        assert_eq!(find_libpython_path(&tmp, "3.12.16").unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

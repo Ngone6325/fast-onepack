@@ -105,4 +105,39 @@ mod tests {
         assert!(rules.iter().any(|r| r.name == "fast_logd"));
         assert!(rules.iter().any(|r| r.name == "fast_gmssld"));
     }
+
+    #[test]
+    fn load_rule_file_parses_custom_toml_and_reports_errors() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-rule-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let good = tmp.join("custom.toml");
+        fs::write(
+            &good,
+            r#"
+name = "custom"
+triggers = ["my_pkg"]
+include_packages = ["my_pkg"]
+hidden_imports = ["my_pkg.plugin"]
+include_dist_info = ["my-pkg"]
+exclude_modules = ["my_pkg.tests"]
+"#,
+        )
+        .unwrap();
+        let rule = load_rule_file(&good).unwrap();
+        assert_eq!(rule.name, "custom");
+        assert_eq!(rule.hidden_imports, vec!["my_pkg.plugin"]);
+
+        let bad = tmp.join("bad.toml");
+        fs::write(&bad, "name = [not a string").unwrap();
+        assert!(matches!(load_rule_file(&bad), Err(RuleError::Toml { .. })));
+
+        assert!(matches!(
+            load_rule_file(&tmp.join("missing.toml")),
+            Err(RuleError::Io { .. })
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
