@@ -14,7 +14,7 @@
   - 所有标准库、依赖及业务 `.pyc` 字节码统一以 **`zstd`** 压缩保存在 `FOPK` 归档内；
   - 启动前从 `FOPK` 解压 `encodings*` 注入 `PyImport_FrozenModules` 完成解释器冷启，并通过 `PyImport_AppendInittab` 注册纯 Rust 内置模块 `_fast_onepack` 在内存中直接解压加载（支持 PEP 420 命名空间包与混合 `.pyd`/`.so` 包）。
 - **按需裁剪运行时 + GUI 自动配置**：
-  - 自动匹配目标平台与 Python 版本，校验 `SHA256SUMS` 并本地缓存；非 GUI 服务继续剔除 Tcl/Tk（FastAPI 示例维持 ~15.2 MiB）；
+  - 自动匹配目标平台与 Python 版本，校验 `SHA256SUMS` 并本地缓存；基于导入依赖闭包按需裁剪标准库 `.pyc`（保留启动依赖、全部 `encodings.*` 及 `stringprep`/`unicodedata`）与可选原生/GUI 库（`OpenSSL`/`_ssl`/`_hashlib`、`_decimal`、`_lzma`/`_bz2`、`_ctypes`/`libffi`、`sqlite3`、`xml`/`pyexpat`、`tcl/tix8.4.3`），并省略清单 JSON 中的默认 `false` 布尔字段；
   - 检测到 `tkinter` / `_tkinter` / `turtle` / `customtkinter` 时自动保留 `tcl/`、`tk`、`_tkinter` 与 `Lib/tkinter` 并使用独立的 `-tk` 字节码缓存，启动时自动设置 `TCL_LIBRARY`、`TK_LIBRARY`；
   - 检测到 `PySide6` / `PyQt6` 时自动收集完整包与插件，并在启动时自动配置 `QT_PLUGIN_PATH`、`QML2_IMPORT_PATH` 与 Windows DLL 搜索路径。
 - **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；内置 `tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`pillow`、`requests`、`certifi`、`numpy`、`cryptography`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld` TOML 规则；支持 `include_libs_dirs` 自动收集 `numpy.libs/`、`pillow.libs/`、`cryptography.libs/` 等同级原生库目录（大小写不敏感匹配）；`FastOnepackLoader` 实现 `get_resource_reader()`（基于 `importlib.resources.readers.FileReader`），确保 `certifi.where()` 等 `importlib.resources` 调用直接指向落盘资源文件。
@@ -27,7 +27,10 @@
   - `--splash <PATH>`：Windows 原生启动闪屏（`.bmp`/`.png`/`.jpg`，内置 Win32 + GDI+ 零额外依赖；业务就绪后可调用 `_fast_onepack.close_splash()` 关闭，退出自动关闭，自动跳过 `--multiprocessing-fork` 子进程）；
   - `--file-version` / `--product-version` / `--file-description` / `--company-name` / `--product-name` / `--copyright`：写入 Windows `VS_VERSIONINFO` 文件属性详细信息；
   - `--macos-bundle` / `--bundle-id`：生成 macOS `.app` bundle（macOS 目标配合 `--windowed` 时自动启用）；
-  - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 默认结合 `exclude_asset_prefixes` 与 `goblin` 动态库依赖闭包做**按需模块裁剪**（`PySide6` 纯 `QtWidgets` 单文件由 `85.13 MiB` 压至 `31.61 MiB`）；可通过 `--keep-all-qt`、`--keep-translations`、`--keep-opengl-sw` 按需保留。
+  - `--keep-all-stdlib`：关闭标准库 `.pyc` 与可选原生/GUI 库（`OpenSSL`/`unicodedata`/`_decimal`/`_lzma`/`_bz2`/`_ctypes`/`sqlite3`/`xml`/`tkinter`/`tix8.4.3`）按需裁剪；
+  - `--keep-tix`：在使用 `tkinter` 时保留 `tcl/tix8.4.3` 组件（默认剔除，消除 Tkinter `onedir` 最后 1 个残留 `WmDefault.py`）；
+  - `--small`：以最小体积为目标打包（未显式传入 `--zstd-level` 时默认使用 zstd level `19`，显式传入时以 `--zstd-level` 为准）；
+  - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 默认结合 `exclude_asset_prefixes` 与 `goblin` 动态库依赖闭包做**按需模块裁剪**（`PySide6` 纯 `QtWidgets` 单文件由 `85.13 MiB` 压至 `31.61 MiB`，叠加导入闭包与 `--small` 后进一步压至 `26.44 MiB` / `22.13 MiB`）；可通过 `--keep-all-qt`、`--keep-translations`、`--keep-opengl-sw` 按需保留。
 
 ## 常用命令
 
@@ -79,6 +82,15 @@ Push-Location examples/tkinter_demo; ..\..\target\release\fast-onepack.exe build
 
 - `*` Tkinter `onedir` 中唯一 `.py` 来自 CPython 自带 `runtime/tcl/tix8.4.3/pref/WmDefault.py`（业务与 `site/` 目录为 0）。PySide6 `fast-onepack` 保留 31 / 裁剪 2140 个文件（`platform="windows"`，`qt_plugin_path_set=true`）。
 - 核心提升：Tkinter `onefile` 构建快 **18.5x**（增量 **19.6x**）、热启快 **1.93x**；PySide6 `onefile` 构建快 **119.5x**、体积小 **12.1%**、热启快 **1.82x**；PySide6 `onedir` 构建快 **40.7x**、体积小 **18.0%**、少 108 个文件。
+
+### 导入闭包裁剪与 `--small` 对比（优化前后）
+
+| 应用 / 模式 | v0.1.0 基线 | 默认裁剪 (zstd=3) | `--small` (zstd=19) | 保留标准库 | 构建耗时 (默认 / small) |
+|---|---:|---:|---:|---:|---:|
+| Tkinter `onefile` | 14.60 MiB | **8.50 MiB** (-41.8%) | **7.35 MiB** (-49.7%) | 222 / 529 | 0.20s / 1.85s |
+| Tkinter `onedir` | 32.76 MiB (`1/0/0`) | **18.78 MiB** (**`0/0/0`**) | — | 222 / 529 | 1.01s |
+| PySide6 `onefile` | 31.61 MiB | **26.44 MiB** (-16.4%) | **22.13 MiB** (-30.0%) | 256 / 515 | 0.43s / 4.05s |
+| FastAPI `onefile` | 15.26 MiB | **13.54 MiB** (-11.2%) | **11.65 MiB** (-23.6%) | 344 / 515 | 1.26s / 3.21s |
 
 ### 常用库实测（`libs-smoke.exe`）
 

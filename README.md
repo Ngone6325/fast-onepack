@@ -75,7 +75,9 @@ fast-onepack inspect dist/demo-api.exe
 - `--macos-bundle` / `--bundle-id`: Generate a macOS `.app` bundle (auto-enabled on macOS targets with `--windowed`).
 - `--add-data SRC=DEST`: Repeatable flag to bundle extra data files or directories into `site/` (accessible via `Path(__file__).resolve().parent / "DEST"`).
 - `--entry-kind`: Auto-detected (`asgi` if `--entry` contains `:`, otherwise `script`). Can still be forced to `asgi`, `script`, or `module`.
-- `--keep-all-stdlib`: Disable import-aware pruning of `sqlite3`, `xml`/`pyexpat`, and `tkinter`/Tcl/Tk.
+- `--keep-all-stdlib`: Disable import-graph stdlib `.pyc` pruning and granular native/GUI library pruning (`sqlite3`, `xml`/`pyexpat`, `tkinter`/Tcl/Tk, `tix8.4.3`, `OpenSSL`/`_hashlib`, `unicodedata`, `_decimal`, `_lzma`/`_bz2`, `_ctypes`/`libffi`).
+- `--keep-tix`: Retain Tcl `tix8.4.3` widgets when bundling `tkinter` (pruned by default; removes the last stray `.py` `WmDefault.py` in Tkinter `onedir`).
+- `--small`: Optimize output for smallest size (defaults `--zstd-level` to `19` when omitted; explicit `--zstd-level` overrides it).
 - `--keep-all-qt`: Disable on-demand `goblin` dependency-closure pruning of `PySide6` / `PyQt6`.
 - `--keep-translations`: Retain Qt `translations/*.qm` files when pruning `PySide6` / `PyQt6`.
 - `--keep-opengl-sw`: Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6` / `PyQt6`.
@@ -98,6 +100,17 @@ Measured on Windows 11 x64 with Python 3.12.10 venv / PBS `3.12.16+20261215` (ca
 
 - `*` The single `.py` in Tkinter `onedir` is CPython's own `runtime/tcl/tix8.4.3/pref/WmDefault.py` (0 in app/`site/`). PySide6 `fast-onepack` kept 31 / pruned 2140 files (`platform="windows"`, `qt_plugin_path_set=true`).
 - Key deltas: Tkinter `onefile` build **18.5x** faster (inc **19.6x**), warm startup **1.93x** faster; PySide6 `onefile` build **119.5x** faster, **-12.1%** smaller, warm startup **1.82x** faster; PySide6 `onedir` build **40.7x** faster, **-18.0%** smaller, 108 fewer files.
+
+### Import-Closure Stdlib & Native-Ext Pruning (Before → After)
+
+Prunes unused stdlib `.pyc` bytecode (keeping boot modules, all `encodings.*`, and `stringprep`/`unicodedata` via `encodings.idna`), drops unused optional native/GUI libraries (`OpenSSL`/`_ssl`/`_hashlib`, `_decimal`, `_lzma`/`_bz2`, `_ctypes`/`libffi`, `sqlite3`, `xml`/`pyexpat`, `tcl/tix8.4.3`), and omits default `false` bools in manifest JSON (`--keep-all-stdlib` disables pruning; `--keep-tix` restores `tix8.4.3`; `--small` uses zstd level 19):
+
+| App / Mode | v0.1.0 Baseline | Default (zstd=3) | `--small` (zstd=19) | Stdlib Kept | Build (def / small) |
+|---|---:|---:|---:|---:|---:|
+| Tkinter `onefile` | 14.60 MiB | **8.50 MiB** (-41.8%) | **7.35 MiB** (-49.7%) | 222 / 529 | 0.20s / 1.85s |
+| Tkinter `onedir` | 32.76 MiB (`1/0/0`) | **18.78 MiB** (**`0/0/0`**) | — | 222 / 529 | 1.01s |
+| PySide6 `onefile` | 31.61 MiB | **26.44 MiB** (-16.4%) | **22.13 MiB** (-30.0%) | 256 / 515 | 0.43s / 4.05s |
+| FastAPI `onefile` | 15.26 MiB | **13.54 MiB** (-11.2%) | **11.65 MiB** (-23.6%) | 344 / 515 | 1.26s / 3.21s |
 
 ### Core Library Smoke Test (`libs-smoke.exe`)
 

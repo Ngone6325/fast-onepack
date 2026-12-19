@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use fast_onepack_analyzer::{AnalyzeRequest, PythonModuleFile, QtTrimOptions, analyze_project};
+use fast_onepack_analyzer::{
+    AnalyzeRequest, PythonModuleFile, QtTrimOptions, analyze_project, compute_stdlib_closure,
+};
 use fast_onepack_archive::{
     ArchiveReader, Codec, EntryKind, EntrypointKind, InputEntry, InputSource, Manifest, PackMode,
     write_archive,
@@ -171,9 +174,12 @@ struct BuildArgs {
     /// Default uvicorn worker count for ASGI apps (can be overridden at runtime via `--workers`) [default: 1].
     #[arg(long)]
     workers: Option<u16>,
-    /// Disable import-aware pruning of optional stdlib native/GUI libraries (sqlite3/xml/tkinter).
+    /// Disable import-aware pruning of stdlib bytecode and optional native/GUI libraries.
     #[arg(long)]
     keep_all_stdlib: bool,
+    /// Retain Tcl `tix8.4.3` widgets when bundling `tkinter`.
+    #[arg(long)]
+    keep_tix: bool,
     /// Disable on-demand Qt (`PySide6`/`PyQt6`) module, plugin, QML, and resource pruning.
     #[arg(long)]
     keep_all_qt: bool,
@@ -183,6 +189,9 @@ struct BuildArgs {
     /// Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6`/`PyQt6`.
     #[arg(long)]
     keep_opengl_sw: bool,
+    /// Optimize output for smallest size (defaults `--zstd-level` to 19 when omitted).
+    #[arg(long)]
+    small: bool,
     /// Hide console window on Windows (uses `fast-onepack-stubw.exe` GUI subsystem launcher).
     #[arg(long, visible_aliases = ["noconsole", "gui"], conflicts_with = "console")]
     windowed: bool,
@@ -475,6 +484,12 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         },
     })
     .context("dependency analysis failed")?;
+    let stdlib_closure = if args.keep_all_stdlib {
+        None
+    } else {
+        let seeds: BTreeSet<String> = analysis.visited_modules.iter().cloned().collect();
+        Some(compute_stdlib_closure(&runtime.stdlib_dir(), &seeds))
+    };
     let d_an = t_an.elapsed();
 
     // 3. Batch-compile all discovered `.py` modules to `.pyc` using a matching-version Python.
@@ -543,12 +558,17 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         CliEntryKind::Script => EntrypointKind::Script,
     };
 
-    let runtime_trim =
-        compute_runtime_trim_options(args.keep_all_stdlib, &analysis.visited_top_levels);
+    let runtime_trim = compute_runtime_trim_options(
+        args.keep_all_stdlib,
+        args.keep_tix,
+        &analysis.visited_top_levels,
+        &analysis.visited_modules,
+        stdlib_closure.as_ref(),
+    );
 
     let mut inputs: Vec<InputEntry> =
         Vec::with_capacity(compiled_pyc.len() + analysis.assets.len() + extra_data.len() + 600);
-    let mut seen_bytecode_mods = std::collections::BTreeSet::new();
+    let mut seen_bytecode_mods = BTreeSet::new();
 
     for (mod_info, pyc_bytes) in analysis.modules.iter().zip(compiled_pyc) {
         let stem = mod_info
@@ -570,10 +590,15 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         });
     }
 
-    // Pack ALL non-bloat stdlib `.pyc` modules straight into FOPK (zero `python3XX.zip` on disk).
-    let stdlib_entries =
-        collect_stdlib_bytecode_entries(&runtime, &compiler_python, runtime_trim.keep_tkinter)
-            .context("failed to compile stdlib bytecode entries")?;
+    // Pack stdlib `.pyc` modules (pruned via import closure unless `--keep-all-stdlib`).
+    let (stdlib_entries, stdlib_total) = collect_stdlib_bytecode_entries(
+        &runtime,
+        &compiler_python,
+        runtime_trim.keep_tkinter,
+        stdlib_closure.as_ref(),
+    )
+    .context("failed to compile stdlib bytecode entries")?;
+    let stdlib_kept = stdlib_entries.len();
     for entry in stdlib_entries {
         if let Some(m) = &entry.module_name
             && seen_bytecode_mods.contains(m)
@@ -787,6 +812,16 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         native_count,
         data_count
     );
+    if args.small {
+        if args.zstd_level == 19 {
+            println!("  compression     : zstd level 19 (--small)");
+        } else {
+            println!("  compression     : zstd level {}", args.zstd_level);
+        }
+    }
+    if stdlib_closure.is_some() {
+        println!("  stdlib pruned   : kept {stdlib_kept} / {stdlib_total} modules");
+    }
     if !analysis.triggered_rules.is_empty() {
         println!(
             "  triggered rules : {}",
@@ -1109,22 +1144,37 @@ fn path_size_bytes(path: &Path) -> u64 {
 
 fn compute_runtime_trim_options(
     keep_all_stdlib: bool,
+    keep_tix: bool,
     visited_top_levels: &[String],
+    visited_modules: &[String],
+    stdlib_closure: Option<&BTreeSet<String>>,
 ) -> RuntimeTrimOptions {
     if keep_all_stdlib {
-        RuntimeTrimOptions::keep_all()
-    } else {
-        RuntimeTrimOptions {
-            keep_sqlite: visited_top_levels
-                .iter()
-                .any(|m| m == "sqlite3" || m == "_sqlite3" || m == "aiosqlite"),
-            keep_xml: visited_top_levels
-                .iter()
-                .any(|m| m == "xml" || m == "pyexpat" || m == "plistlib" || m == "lxml"),
-            keep_tkinter: visited_top_levels.iter().any(|m| {
-                m == "tkinter" || m == "_tkinter" || m == "turtle" || m == "customtkinter"
-            }),
-        }
+        return RuntimeTrimOptions::keep_all();
+    }
+    let has_any = |names: &[&str]| {
+        names.iter().any(|&name| {
+            visited_top_levels.iter().any(|m| m == name)
+                || visited_modules.iter().any(|m| m == name)
+                || stdlib_closure.is_some_and(|c| c.contains(name))
+        })
+    };
+    let has_direct = |names: &[&str]| {
+        names.iter().any(|&name| {
+            visited_top_levels.iter().any(|m| m == name)
+                || visited_modules.iter().any(|m| m == name)
+        })
+    };
+    RuntimeTrimOptions {
+        keep_sqlite: has_any(&["sqlite3", "_sqlite3", "aiosqlite"]),
+        keep_xml: has_any(&["xml", "pyexpat", "_elementtree", "plistlib", "lxml"]),
+        keep_tkinter: has_any(&["tkinter", "_tkinter", "turtle", "customtkinter"]),
+        keep_tix: keep_tix || has_direct(&["tkinter.tix"]),
+        keep_ssl: has_any(&["ssl", "_ssl", "hashlib", "_hashlib"]),
+        keep_decimal: has_any(&["decimal", "_decimal"]),
+        keep_compression: has_any(&["lzma", "_lzma", "bz2", "_bz2"]),
+        keep_unicodedata: has_any(&["unicodedata", "stringprep", "idna", "encodings.idna"]),
+        keep_ctypes: has_any(&["ctypes", "_ctypes"]),
     }
 }
 
@@ -1141,28 +1191,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_runtime_trim_options_tracks_sqlite_xml_and_tkinter() {
-        let none = compute_runtime_trim_options(false, &["fastapi".into(), "pydantic".into()]);
+    fn compute_runtime_trim_options_tracks_all_native_ext_flags() {
+        let none = compute_runtime_trim_options(
+            false,
+            false,
+            &["fastapi".into(), "pydantic".into()],
+            &["fastapi".into(), "pydantic".into()],
+            Some(&BTreeSet::from(["encodings.utf_8".to_string()])),
+        );
         assert!(!none.keep_sqlite);
         assert!(!none.keep_xml);
         assert!(!none.keep_tkinter);
+        assert!(!none.keep_tix);
+        assert!(!none.keep_ssl);
+        assert!(!none.keep_decimal);
+        assert!(!none.keep_compression);
+        assert!(!none.keep_unicodedata);
+        assert!(!none.keep_ctypes);
+
+        // `encodings.idna` in stdlib closure must retain `unicodedata` so `traceback`, `idna`,
+        // non-ASCII `urllib.parse`, and `re` `\N{...}` never fail at runtime.
+        let with_idna_closure = compute_runtime_trim_options(
+            false,
+            false,
+            &[],
+            &[],
+            Some(&BTreeSet::from(["encodings.idna".to_string()])),
+        );
+        assert!(with_idna_closure.keep_unicodedata);
+        assert!(!with_idna_closure.keep_ssl);
 
         let all_detected = compute_runtime_trim_options(
             false,
-            &["aiosqlite".into(), "lxml".into(), "customtkinter".into()],
+            false,
+            &[
+                "aiosqlite".into(),
+                "lxml".into(),
+                "customtkinter".into(),
+                "idna".into(),
+            ],
+            &["tkinter.tix".into()],
+            Some(&BTreeSet::from([
+                "ssl".to_string(),
+                "decimal".to_string(),
+                "lzma".to_string(),
+                "ctypes".to_string(),
+            ])),
         );
         assert!(all_detected.keep_sqlite);
         assert!(all_detected.keep_xml);
         assert!(all_detected.keep_tkinter);
+        assert!(all_detected.keep_tix);
+        assert!(all_detected.keep_ssl);
+        assert!(all_detected.keep_decimal);
+        assert!(all_detected.keep_compression);
+        assert!(all_detected.keep_unicodedata);
+        assert!(all_detected.keep_ctypes);
 
-        let tk = compute_runtime_trim_options(false, &["tkinter".into()]);
+        let tk = compute_runtime_trim_options(
+            false,
+            true,
+            &["tkinter".into()],
+            &["tkinter.ttk".into()],
+            None,
+        );
         assert!(tk.keep_tkinter);
+        assert!(tk.keep_tix);
         assert!(!tk.keep_sqlite);
+        assert!(!tk.keep_ssl);
 
-        let forced = compute_runtime_trim_options(true, &[]);
+        let forced = compute_runtime_trim_options(true, false, &[], &[], None);
         assert!(forced.keep_sqlite);
         assert!(forced.keep_xml);
         assert!(forced.keep_tkinter);
+        assert!(forced.keep_tix);
+        assert!(forced.keep_ssl);
+        assert!(forced.keep_decimal);
+        assert!(forced.keep_compression);
+        assert!(forced.keep_unicodedata);
+        assert!(forced.keep_ctypes);
     }
 
     #[test]

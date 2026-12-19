@@ -2,8 +2,10 @@ pub mod imports;
 pub mod native;
 pub mod qt;
 pub mod rules;
+pub mod stdlib;
 
 pub use qt::QtTrimOptions;
+pub use stdlib::compute_stdlib_closure;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -69,6 +71,7 @@ pub struct AnalysisResult {
     pub site_dirs: Vec<PathBuf>,
     pub triggered_rules: Vec<String>,
     pub visited_top_levels: Vec<String>,
+    pub visited_modules: Vec<String>,
     pub unresolved_native_deps: Vec<(String, String)>,
     pub qt_pruned_summary: Vec<String>,
 }
@@ -235,6 +238,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
     let mut parsed_cache: HashMap<PathBuf, Vec<crate::imports::ImportStatement>> = HashMap::new();
 
     let mut visited_top_levels: BTreeSet<String> = BTreeSet::new();
+    let mut visited_modules: BTreeSet<String> = BTreeSet::new();
     let mut qt_imported_modules: BTreeSet<String> = BTreeSet::new();
     let mut qt_wildcards: BTreeSet<String> = BTreeSet::new();
     let mut collected_packages: BTreeSet<String> = BTreeSet::new();
@@ -270,6 +274,11 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
             }
             let top = mod_name.split('.').next().unwrap_or(&mod_name).to_string();
             visited_top_levels.insert(top.clone());
+            if mod_name != req.entry_module
+                && !index.modules.get(&mod_name).is_some_and(|i| i.is_user_code)
+            {
+                visited_modules.insert(mod_name.clone());
+            }
 
             // Also ensure parent packages are queued so `__init__.py` is always present.
             let parts: Vec<&str> = mod_name.split('.').collect();
@@ -339,6 +348,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                             continue;
                         }
                         visited_top_levels.insert(target_top.to_string());
+                        visited_modules.insert(target.clone());
                         if !is_qt_internal {
                             qt_imported_modules.insert(target.clone());
                         }
@@ -502,6 +512,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         site_dirs,
         triggered_rules: triggered_rules.into_iter().collect(),
         visited_top_levels: visited_top_levels.into_iter().collect(),
+        visited_modules: visited_modules.into_iter().collect(),
         unresolved_native_deps,
         qt_pruned_summary,
     })

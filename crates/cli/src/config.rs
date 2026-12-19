@@ -12,6 +12,7 @@ pub(crate) const DEFAULT_OUT_DIR: &str = "dist";
 pub(crate) const DEFAULT_HOST: &str = "127.0.0.1";
 pub(crate) const DEFAULT_PORT: u16 = 8000;
 pub(crate) const DEFAULT_WORKERS: u16 = 1;
+pub(crate) const SMALL_ZSTD_LEVEL: i32 = 19;
 
 const PROJECT_CONFIG_FILE: &str = "fast-onepack.toml";
 const PYPROJECT_FILE: &str = "pyproject.toml";
@@ -102,9 +103,11 @@ pub(crate) struct BuildConfig {
     pub port: Option<u16>,
     pub workers: Option<u16>,
     pub keep_all_stdlib: Option<bool>,
+    pub keep_tix: Option<bool>,
     pub keep_all_qt: Option<bool>,
     pub keep_translations: Option<bool>,
     pub keep_opengl_sw: Option<bool>,
+    pub small: Option<bool>,
     pub windowed: Option<bool>,
     pub console: Option<bool>,
     pub icon: Option<PathBuf>,
@@ -164,9 +167,11 @@ pub(crate) struct ResolvedBuildArgs {
     pub port: u16,
     pub workers: u16,
     pub keep_all_stdlib: bool,
+    pub keep_tix: bool,
     pub keep_all_qt: bool,
     pub keep_translations: bool,
     pub keep_opengl_sw: bool,
+    pub small: bool,
     pub windowed: bool,
     pub console: bool,
     pub icon: Option<PathBuf>,
@@ -275,9 +280,11 @@ impl BuildConfig {
             port,
             workers,
             keep_all_stdlib,
+            keep_tix,
             keep_all_qt,
             keep_translations,
             keep_opengl_sw,
+            small,
             icon,
             splash,
             file_version,
@@ -337,9 +344,11 @@ impl BuildConfig {
             port: cli.port,
             workers: cli.workers,
             keep_all_stdlib: true_only(cli.keep_all_stdlib),
+            keep_tix: true_only(cli.keep_tix),
             keep_all_qt: true_only(cli.keep_all_qt),
             keep_translations: true_only(cli.keep_translations),
             keep_opengl_sw: true_only(cli.keep_opengl_sw),
+            small: true_only(cli.small),
             windowed: true_only(cli.windowed),
             console: true_only(cli.console),
             icon: cli.icon,
@@ -362,6 +371,12 @@ impl BuildConfig {
         let entry_file = self.entry_file.context(
             "missing entry_file: pass <ENTRY_FILE> on the command line or set `entry_file` in fast-onepack.toml / [tool.fast-onepack]",
         )?;
+        let small = self.small.unwrap_or(false);
+        let zstd_level = self.zstd_level.unwrap_or(if small {
+            SMALL_ZSTD_LEVEL
+        } else {
+            DEFAULT_ZSTD_LEVEL
+        });
         Ok(ResolvedBuildArgs {
             entry_file,
             entry: self.entry,
@@ -388,9 +403,11 @@ impl BuildConfig {
             port: self.port.unwrap_or(DEFAULT_PORT),
             workers: self.workers.unwrap_or(DEFAULT_WORKERS),
             keep_all_stdlib: self.keep_all_stdlib.unwrap_or(false),
+            keep_tix: self.keep_tix.unwrap_or(false),
             keep_all_qt: self.keep_all_qt.unwrap_or(false),
             keep_translations: self.keep_translations.unwrap_or(false),
             keep_opengl_sw: self.keep_opengl_sw.unwrap_or(false),
+            small,
             windowed: self.windowed.unwrap_or(false),
             console: self.console.unwrap_or(false),
             icon: self.icon,
@@ -405,7 +422,7 @@ impl BuildConfig {
             bundle_id: self.bundle_id,
             add_data: self.add_data.unwrap_or_default(),
             extra_bins: self.extra_bins.unwrap_or_default(),
-            zstd_level: self.zstd_level.unwrap_or(DEFAULT_ZSTD_LEVEL),
+            zstd_level,
         })
     }
 }
@@ -1004,5 +1021,36 @@ hidden_imports = ["cfg_mod"]
             resolved.add_data,
             vec![format!("{}=assets", demo_dir.join("assets").display())]
         );
+    }
+
+    #[test]
+    fn small_and_keep_tix_work_in_config_and_cli() {
+        let root = temp_dir("small-tix");
+        let cfg_path = root.join("fast-onepack.toml");
+        fs::write(
+            &cfg_path,
+            "entry_file = \"app.py\"\nsmall = true\nkeep_tix = true\n",
+        )
+        .unwrap();
+
+        let (cfg_only, _) = resolve_build_args(parse_build(&[]), &root).unwrap();
+        assert!(cfg_only.small);
+        assert!(cfg_only.keep_tix);
+        assert_eq!(cfg_only.zstd_level, SMALL_ZSTD_LEVEL);
+
+        let (explicit_level, _) =
+            resolve_build_args(parse_build(&["--zstd-level", "5"]), &root).unwrap();
+        assert!(explicit_level.small);
+        assert_eq!(explicit_level.zstd_level, 5);
+
+        let empty = temp_dir("small-cli");
+        let (cli_small, _) =
+            resolve_build_args(parse_build(&["app.py", "--small", "--keep-tix"]), &empty).unwrap();
+        assert!(cli_small.small);
+        assert!(cli_small.keep_tix);
+        assert_eq!(cli_small.zstd_level, SMALL_ZSTD_LEVEL);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&empty);
     }
 }

@@ -100,14 +100,14 @@ pub struct ArchiveEntry {
     pub offset: u64,
     pub compressed_len: u64,
     pub uncompressed_len: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub executable: bool,
     /// Relative symlink target (used primarily for Linux python-build-standalone runtimes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symlink_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_package: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rel_py_path: Option<String>,
@@ -1000,5 +1000,50 @@ mod tests {
         let p2 = ensure_sitecustomize(&tmp).unwrap();
         assert_eq!(p1, p2);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn archive_entry_omits_false_bools_and_reads_legacy_json() {
+        let compact = ArchiveEntry {
+            path: "a.pyc".into(),
+            kind: EntryKind::Bytecode,
+            codec: Codec::Zstd,
+            offset: 0,
+            compressed_len: 10,
+            uncompressed_len: 20,
+            executable: false,
+            symlink_target: None,
+            module_name: Some("a".into()),
+            is_package: false,
+            rel_py_path: Some("a.py".into()),
+        };
+        let json = serde_json::to_string(&compact).unwrap();
+        assert!(!json.contains("\"executable\""), "json={json}");
+        assert!(!json.contains("\"is_package\""), "json={json}");
+
+        let roundtrip: ArchiveEntry = serde_json::from_str(&json).unwrap();
+        assert!(!roundtrip.executable);
+        assert!(!roundtrip.is_package);
+
+        let full = ArchiveEntry {
+            executable: true,
+            is_package: true,
+            ..compact
+        };
+        let full_json = serde_json::to_string(&full).unwrap();
+        assert!(
+            full_json.contains("\"executable\":true"),
+            "json={full_json}"
+        );
+        assert!(
+            full_json.contains("\"is_package\":true"),
+            "json={full_json}"
+        );
+
+        // Legacy FOPK v1 manifest JSON with explicit `false` flags must remain readable.
+        let legacy = r#"{"path":"b.py","kind":"data","codec":"raw","offset":0,"compressed_len":1,"uncompressed_len":1,"executable":false,"is_package":false}"#;
+        let parsed: ArchiveEntry = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.executable);
+        assert!(!parsed.is_package);
     }
 }

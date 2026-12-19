@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -165,6 +165,12 @@ pub struct RuntimeTrimOptions {
     pub keep_sqlite: bool,
     pub keep_xml: bool,
     pub keep_tkinter: bool,
+    pub keep_tix: bool,
+    pub keep_ssl: bool,
+    pub keep_decimal: bool,
+    pub keep_compression: bool,
+    pub keep_unicodedata: bool,
+    pub keep_ctypes: bool,
 }
 
 impl RuntimeTrimOptions {
@@ -173,6 +179,12 @@ impl RuntimeTrimOptions {
             keep_sqlite: true,
             keep_xml: true,
             keep_tkinter: true,
+            keep_tix: true,
+            keep_ssl: true,
+            keep_decimal: true,
+            keep_compression: true,
+            keep_unicodedata: true,
+            keep_ctypes: true,
         }
     }
 }
@@ -852,6 +864,49 @@ pub fn should_trim_runtime_path_with_zip(rel_slash: &str, trim: RuntimeTrimOptio
     {
         return true;
     }
+    if !trim.keep_tix && (lower.starts_with("tcl/tix") || lower.starts_with("lib/tix")) {
+        return true;
+    }
+    if !trim.keep_ssl
+        && (lower.starts_with("dlls/libcrypto")
+            || lower.starts_with("dlls/libssl")
+            || lower.starts_with("dlls/_ssl")
+            || lower.starts_with("dlls/_hashlib")
+            || lower.starts_with("lib/libcrypto")
+            || lower.starts_with("lib/libssl")
+            || lower.contains("/lib-dynload/_ssl")
+            || lower.contains("/lib-dynload/_hashlib"))
+    {
+        return true;
+    }
+    if !trim.keep_decimal
+        && (lower.starts_with("dlls/_decimal") || lower.contains("/lib-dynload/_decimal"))
+    {
+        return true;
+    }
+    if !trim.keep_compression
+        && (lower.starts_with("dlls/_lzma")
+            || lower.starts_with("dlls/_bz2")
+            || lower.contains("/lib-dynload/_lzma")
+            || lower.contains("/lib-dynload/_bz2")
+            || lower.starts_with("lib/liblzma")
+            || lower.starts_with("lib/libbz2"))
+    {
+        return true;
+    }
+    if !trim.keep_unicodedata
+        && (lower.starts_with("dlls/unicodedata") || lower.contains("/lib-dynload/unicodedata"))
+    {
+        return true;
+    }
+    if !trim.keep_ctypes
+        && (lower.starts_with("dlls/_ctypes")
+            || lower.starts_with("dlls/libffi")
+            || lower.contains("/lib-dynload/_ctypes")
+            || lower.starts_with("lib/libffi"))
+    {
+        return true;
+    }
     if let Some(inner) = strip_stdlib_prefix(&lower) {
         // Keep native extensions (e.g. Linux `lib-dynload/*.so`); strip `.py` sources and doc scraps.
         if inner.starts_with("lib-dynload/") {
@@ -891,11 +946,16 @@ pub fn should_trim_runtime_path_embedded(rel_slash: &str, trim: RuntimeTrimOptio
 
 /// Compile every non-bloat stdlib `.py` module into `InputEntry` records (`Codec::Zstd`) so they
 /// live straight inside the `FOPK` archive with zero `python3XX.zip` and zero `.py` files on disk.
+///
+/// Reuses the cached full stdlib `.pyc` bundle across builds; when `allowed_modules` is `Some`,
+/// only rows in `allowed_modules` (plus `encodings` / `encodings.*`) are emitted. Returns
+/// `(kept_entries, total_cached_stdlib_rows)`.
 pub fn collect_stdlib_bytecode_entries(
     runtime: &ResolvedRuntime,
     compiler_python: &Path,
     keep_tkinter: bool,
-) -> Result<Vec<InputEntry>> {
+    allowed_modules: Option<&BTreeSet<String>>,
+) -> Result<(Vec<InputEntry>, usize)> {
     let cache_dir = default_cache_root().join("stdlib-pyc");
     fs::create_dir_all(&cache_dir)?;
     let tk_suffix = if keep_tkinter { "-tk" } else { "" };
@@ -1024,8 +1084,19 @@ with open(out_path, "w", encoding="utf-8") as out:
     }
     let text = fs::read_to_string(&cache_file)?;
     let rows: Vec<StdlibRow> = serde_json::from_str(&text)?;
-    let mut out = Vec::with_capacity(rows.len());
+    let total_rows = rows.len();
+    let mut out = Vec::with_capacity(match allowed_modules {
+        Some(allowed) => allowed.len().min(total_rows),
+        None => total_rows,
+    });
     for row in rows {
+        if let Some(allowed) = allowed_modules
+            && row.module != "encodings"
+            && !row.module.starts_with("encodings.")
+            && !allowed.contains(&row.module)
+        {
+            continue;
+        }
         let bytes = decode_base64(&row.b64)?;
         out.push(InputEntry {
             path: format!("_stdlib/{}", row.pyc_path),
@@ -1038,7 +1109,7 @@ with open(out_path, "w", encoding="utf-8") as out:
             rel_py_path: Some(row.rel_py_path),
         });
     }
-    Ok(out)
+    Ok((out, total_rows))
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>> {
@@ -1433,13 +1504,21 @@ mod tests {
             "Lib/ctypes/macholib/fetch_macholib",
             default_trim
         ));
-        assert!(!should_trim_runtime_path_with_zip(
+        assert!(should_trim_runtime_path_with_zip(
             "lib/python3.12/lib-dynload/_ssl.cpython-312-x86_64-linux-gnu.so",
             default_trim
         ));
-        assert!(!should_trim_runtime_path_with_zip(
+        assert!(should_trim_runtime_path_with_zip(
             "DLLs/_ssl.pyd",
             default_trim
+        ));
+        assert!(!should_trim_runtime_path_with_zip(
+            "lib/python3.12/lib-dynload/_ssl.cpython-312-x86_64-linux-gnu.so",
+            RuntimeTrimOptions::keep_all()
+        ));
+        assert!(!should_trim_runtime_path_with_zip(
+            "DLLs/_ssl.pyd",
+            RuntimeTrimOptions::keep_all()
         ));
         assert!(!should_trim_runtime_path_with_zip(
             "python.exe",
@@ -1491,10 +1570,36 @@ mod tests {
             "lib/libpython3.12.dylib",
             trim
         ));
-        assert!(!should_trim_runtime_path_embedded("DLLs/_ssl.pyd", trim));
-        assert!(!should_trim_runtime_path_embedded(
+        assert!(should_trim_runtime_path_embedded("DLLs/_ssl.pyd", trim));
+        assert!(should_trim_runtime_path_embedded(
+            "DLLs/libcrypto-3-x64.dll",
+            trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "DLLs/libssl-3-x64.dll",
+            trim
+        ));
+        assert!(should_trim_runtime_path_embedded("DLLs/_hashlib.pyd", trim));
+        assert!(should_trim_runtime_path_embedded(
+            "DLLs/unicodedata.pyd",
+            trim
+        ));
+        assert!(should_trim_runtime_path_embedded("DLLs/_decimal.pyd", trim));
+        assert!(should_trim_runtime_path_embedded("DLLs/_lzma.pyd", trim));
+        assert!(should_trim_runtime_path_embedded("DLLs/_bz2.pyd", trim));
+        assert!(should_trim_runtime_path_embedded("DLLs/_ctypes.pyd", trim));
+        assert!(should_trim_runtime_path_embedded("DLLs/libffi-8.dll", trim));
+        assert!(should_trim_runtime_path_embedded(
             "lib/python3.12/lib-dynload/_ssl.cpython-312-aarch64-linux-gnu.so",
             trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "DLLs/_ssl.pyd",
+            RuntimeTrimOptions::keep_all()
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "lib/python3.12/lib-dynload/_ssl.cpython-312-aarch64-linux-gnu.so",
+            RuntimeTrimOptions::keep_all()
         ));
     }
 
@@ -1584,7 +1689,18 @@ mod tests {
         };
         let entries = collect_runtime_entries_embedded(&rt, RuntimeTrimOptions::default()).unwrap();
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, vec!["DLLs/_ssl.pyd", "python312.dll"]);
+        assert_eq!(paths, vec!["python312.dll"]);
+
+        let entries_ssl = collect_runtime_entries_embedded(
+            &rt,
+            RuntimeTrimOptions {
+                keep_ssl: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ssl_paths: Vec<&str> = entries_ssl.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(ssl_paths, vec!["DLLs/_ssl.pyd", "python312.dll"]);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1673,5 +1789,116 @@ mod tests {
             "DLLs/_testclinic.pyd",
             tk_trim
         ));
+        // `tix8.4.3` is pruned unless `keep_tix` is explicitly set.
+        assert!(should_trim_runtime_path_embedded(
+            "tcl/tix8.4.3/WmDefault.py",
+            tk_trim
+        ));
+        assert!(should_trim_runtime_path_embedded(
+            "lib/tix8.4.3/Tix.tcl",
+            tk_trim
+        ));
+        let tix_trim = RuntimeTrimOptions {
+            keep_tkinter: true,
+            keep_tix: true,
+            ..Default::default()
+        };
+        assert!(!should_trim_runtime_path_embedded(
+            "tcl/tix8.4.3/WmDefault.py",
+            tix_trim
+        ));
+        assert!(!should_trim_runtime_path_embedded(
+            "tcl/tix8.4.3/Tix.tcl",
+            RuntimeTrimOptions::keep_all()
+        ));
+    }
+
+    #[test]
+    fn granular_native_ext_flags_match_windows_and_posix_layouts() {
+        let base = RuntimeTrimOptions::default();
+        let cases: &[(RuntimeTrimOptions, &[&str], &[&str])] = &[
+            (
+                RuntimeTrimOptions {
+                    keep_ssl: true,
+                    ..base
+                },
+                &[
+                    "DLLs/libcrypto-3-x64.dll",
+                    "DLLs/libssl-3-x64.dll",
+                    "DLLs/_ssl.pyd",
+                    "DLLs/_hashlib.pyd",
+                    "lib/libcrypto.so.3",
+                    "lib/libssl.3.dylib",
+                    "lib/python3.12/lib-dynload/_ssl.cpython-312-x86_64-linux-gnu.so",
+                    "lib/python3.12/lib-dynload/_hashlib.cpython-312-x86_64-linux-gnu.so",
+                ],
+                &["DLLs/_decimal.pyd", "DLLs/unicodedata.pyd"],
+            ),
+            (
+                RuntimeTrimOptions {
+                    keep_decimal: true,
+                    ..base
+                },
+                &[
+                    "DLLs/_decimal.pyd",
+                    "lib/python3.12/lib-dynload/_decimal.cpython-312-x86_64-linux-gnu.so",
+                ],
+                &["DLLs/_lzma.pyd", "DLLs/_ctypes.pyd"],
+            ),
+            (
+                RuntimeTrimOptions {
+                    keep_compression: true,
+                    ..base
+                },
+                &[
+                    "DLLs/_lzma.pyd",
+                    "DLLs/_bz2.pyd",
+                    "lib/python3.12/lib-dynload/_lzma.cpython-312-x86_64-linux-gnu.so",
+                    "lib/python3.12/lib-dynload/_bz2.cpython-312-x86_64-linux-gnu.so",
+                    "lib/liblzma.so.5",
+                    "lib/libbz2.so.1",
+                ],
+                &["DLLs/unicodedata.pyd", "DLLs/_ssl.pyd"],
+            ),
+            (
+                RuntimeTrimOptions {
+                    keep_unicodedata: true,
+                    ..base
+                },
+                &[
+                    "DLLs/unicodedata.pyd",
+                    "lib/python3.12/lib-dynload/unicodedata.cpython-312-x86_64-linux-gnu.so",
+                ],
+                &["DLLs/_bz2.pyd", "DLLs/libffi-8.dll"],
+            ),
+            (
+                RuntimeTrimOptions {
+                    keep_ctypes: true,
+                    ..base
+                },
+                &[
+                    "DLLs/_ctypes.pyd",
+                    "DLLs/libffi-8.dll",
+                    "lib/python3.12/lib-dynload/_ctypes.cpython-312-x86_64-linux-gnu.so",
+                    "lib/libffi.so.8",
+                ],
+                &["DLLs/_ctypes_test.pyd", "DLLs/_decimal.pyd"],
+            ),
+        ];
+
+        for (opts, kept, dropped) in cases {
+            for p in *kept {
+                assert!(
+                    !should_trim_runtime_path_embedded(p, *opts),
+                    "expected kept: {p}"
+                );
+            }
+            for p in *dropped {
+                assert!(
+                    should_trim_runtime_path_embedded(p, *opts),
+                    "expected dropped: {p}"
+                );
+            }
+        }
     }
 }
