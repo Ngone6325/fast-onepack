@@ -83,7 +83,7 @@ struct Frozen313 {
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
-static MODULE_METHODS: SyncCell<[PyMethodDef; 9]> = SyncCell(UnsafeCell::new([
+static MODULE_METHODS: SyncCell<[PyMethodDef; 11]> = SyncCell(UnsafeCell::new([
     PyMethodDef {
         ml_name: c"load_pyc".as_ptr(),
         ml_meth: Some(py_load_pyc),
@@ -93,6 +93,18 @@ static MODULE_METHODS: SyncCell<[PyMethodDef; 9]> = SyncCell(UnsafeCell::new([
     PyMethodDef {
         ml_name: c"index_tsv".as_ptr(),
         ml_meth: Some(py_index_tsv),
+        ml_flags: METH_NOARGS,
+        ml_doc: ptr::null(),
+    },
+    PyMethodDef {
+        ml_name: c"read_data".as_ptr(),
+        ml_meth: Some(py_read_data),
+        ml_flags: METH_O,
+        ml_doc: ptr::null(),
+    },
+    PyMethodDef {
+        ml_name: c"data_index".as_ptr(),
+        ml_meth: Some(py_data_index),
         ml_flags: METH_NOARGS,
         ml_doc: ptr::null(),
     },
@@ -205,6 +217,8 @@ struct StubState {
     archive_file: Mutex<File>,
     bytecode_map: HashMap<String, ArchiveEntry>,
     index_tsv: String,
+    virtual_data_map: HashMap<String, ArchiveEntry>,
+    virtual_data_index: String,
     manifest_json: String,
     exe_path: String,
     site_dir: String,
@@ -267,23 +281,22 @@ unsafe extern "C" fn pyinit_fast_onepack() -> *mut c_void {
     }
 }
 
-unsafe extern "C" fn py_load_pyc(_self: *mut c_void, arg: *mut c_void) -> *mut c_void {
-    let Some(state) = STATE.get() else {
-        return ptr::null_mut();
-    };
+unsafe fn py_read_mapped_entry(
+    state: &StubState,
+    map: &HashMap<String, ArchiveEntry>,
+    arg: *mut c_void,
+    non_utf8_msg: &CStr,
+) -> *mut c_void {
     unsafe {
         let name_ptr = (state.api.py_unicode_as_utf8)(arg);
         if name_ptr.is_null() {
             return ptr::null_mut();
         }
         let Ok(name) = CStr::from_ptr(name_ptr).to_str() else {
-            (state.api.py_err_set_string)(
-                *state.api.py_exc_key_error_ptr,
-                c"non-utf8 module name".as_ptr(),
-            );
+            (state.api.py_err_set_string)(*state.api.py_exc_key_error_ptr, non_utf8_msg.as_ptr());
             return ptr::null_mut();
         };
-        let Some(entry) = state.bytecode_map.get(name) else {
+        let Some(entry) = map.get(name) else {
             let msg = CString::new(name).unwrap_or_default();
             (state.api.py_err_set_string)(*state.api.py_exc_key_error_ptr, msg.as_ptr());
             return ptr::null_mut();
@@ -312,11 +325,32 @@ unsafe extern "C" fn py_load_pyc(_self: *mut c_void, arg: *mut c_void) -> *mut c
     }
 }
 
+unsafe extern "C" fn py_load_pyc(_self: *mut c_void, arg: *mut c_void) -> *mut c_void {
+    let Some(state) = STATE.get() else {
+        return ptr::null_mut();
+    };
+    unsafe { py_read_mapped_entry(state, &state.bytecode_map, arg, c"non-utf8 module name") }
+}
+
 unsafe extern "C" fn py_index_tsv(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
     let Some(state) = STATE.get() else {
         return ptr::null_mut();
     };
     unsafe { py_str(&state.api, &state.index_tsv) }
+}
+
+unsafe extern "C" fn py_read_data(_self: *mut c_void, arg: *mut c_void) -> *mut c_void {
+    let Some(state) = STATE.get() else {
+        return ptr::null_mut();
+    };
+    unsafe { py_read_mapped_entry(state, &state.virtual_data_map, arg, c"non-utf8 data path") }
+}
+
+unsafe extern "C" fn py_data_index(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
+    let Some(state) = STATE.get() else {
+        return ptr::null_mut();
+    };
+    unsafe { py_str(&state.api, &state.virtual_data_index) }
 }
 
 unsafe extern "C" fn py_manifest_json(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
@@ -650,6 +684,20 @@ fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_onedir_layout(exe_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let internal_dir = exe_dir.join("_internal");
+    let base_dir = if internal_dir.join("app.fopk").is_file() {
+        internal_dir
+    } else {
+        exe_dir.to_path_buf()
+    };
+    (
+        base_dir.join("app.fopk"),
+        base_dir.join("runtime"),
+        base_dir.join("site"),
+    )
+}
+
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let exe_path = std::env::current_exe()?;
     let exe_dir = exe_path
@@ -674,20 +722,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
 
             (reader, exe_path.clone(), rt_dir, st_dir)
         } else {
-            // `--onedir`: sibling `app.fopk`, `runtime/`, and `site/`.
-            let fopk_path = exe_dir.join("app.fopk");
+            // `--onedir`: prefer `_internal/{runtime,site,app.fopk}`, falling back to legacy `exe_dir`.
+            let (fopk_path, rt_dir, st_dir) = resolve_onedir_layout(exe_dir);
             let reader = ArchiveReader::open(&fopk_path).map_err(|e| {
                 format!(
                     "failed to open sibling archive {}: {e}",
                     fopk_path.display()
                 )
             })?;
-            (
-                reader,
-                fopk_path,
-                exe_dir.join("runtime"),
-                exe_dir.join("site"),
-            )
+            (reader, fopk_path, rt_dir, st_dir)
         };
 
     // Strip stray host PYTHON* variables so the embedded interpreter runs cleanly isolated.
@@ -727,6 +770,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let archive_file = File::open(&archive_path)?;
     let mut bytecode_map = HashMap::new();
     let mut index_tsv = String::new();
+    let mut virtual_data_map = HashMap::new();
+    let mut virtual_data_index = String::new();
     for entry in &reader.manifest.entries {
         if entry.kind == EntryKind::Bytecode
             && let Some(mod_name) = &entry.module_name
@@ -740,6 +785,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             index_tsv.push_str(rel);
             index_tsv.push('\n');
             bytecode_map.insert(mod_name.clone(), entry.clone());
+        } else if entry.kind == EntryKind::VirtualData {
+            virtual_data_index.push_str(&entry.path);
+            virtual_data_index.push('\n');
+            virtual_data_map.insert(entry.path.clone(), entry.clone());
         }
     }
     let manifest_json = serde_json::to_string(&reader.manifest)?;
@@ -749,6 +798,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         archive_file: Mutex::new(archive_file),
         bytecode_map,
         index_tsv,
+        virtual_data_map,
+        virtual_data_index,
         manifest_json,
         exe_path: exe_path.to_string_lossy().into_owned(),
         site_dir: site_dir.to_string_lossy().into_owned(),
@@ -849,6 +900,32 @@ mod tests {
         std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
         std::fs::write(&expected, b"stub").unwrap();
         assert_eq!(find_libpython_path(&tmp, "3.12.16").unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_onedir_layout_prefers_internal_and_falls_back_to_legacy() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-stub-onedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Without `_internal/app.fopk`, fall back to legacy `exe_dir`.
+        std::fs::write(tmp.join("app.fopk"), b"legacy").unwrap();
+        let (fopk, rt, site) = resolve_onedir_layout(&tmp);
+        assert_eq!(fopk, tmp.join("app.fopk"));
+        assert_eq!(rt, tmp.join("runtime"));
+        assert_eq!(site, tmp.join("site"));
+
+        // With `_internal/app.fopk`, prefer `_internal`.
+        let internal = tmp.join("_internal");
+        std::fs::create_dir_all(&internal).unwrap();
+        std::fs::write(internal.join("app.fopk"), b"new").unwrap();
+        let (fopk, rt, site) = resolve_onedir_layout(&tmp);
+        assert_eq!(fopk, internal.join("app.fopk"));
+        assert_eq!(rt, internal.join("runtime"));
+        assert_eq!(site, internal.join("site"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

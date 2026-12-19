@@ -234,6 +234,9 @@ struct BuildArgs {
     /// Optional companion executable(s) copied beside the output binary (e.g. `fast-logd.exe`).
     #[arg(long = "extra-bin")]
     extra_bins: Vec<PathBuf>,
+    /// Extract `*.dist-info/` and `tzdata/` files to disk instead of packing them as virtual in-memory archive entries.
+    #[arg(long)]
+    no_virtual_data: bool,
     /// Zstd compression level (1..=19) for runtime/native/data entries [default: 3].
     #[arg(long)]
     zstd_level: Option<i32>,
@@ -335,10 +338,11 @@ fn cmd_inspect(path: &Path) -> Result<()> {
     println!("stub_offset   : {} bytes", reader.archive_start_offset());
     println!("entries       : {}", m.entries.len());
 
-    let mut groups: [(EntryKind, &str, usize, u64, u64); 4] = [
+    let mut groups: [(EntryKind, &str, usize, u64, u64); 5] = [
         (EntryKind::Runtime, "runtime", 0, 0, 0),
         (EntryKind::Native, "native", 0, 0, 0),
         (EntryKind::Data, "data", 0, 0, 0),
+        (EntryKind::VirtualData, "virtual", 0, 0, 0),
         (EntryKind::Bytecode, "bytecode", 0, 0, 0),
     ];
     for e in &m.entries {
@@ -654,6 +658,9 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         extra_data_paths.insert(item.rel_path.clone());
     }
 
+    let mut virtual_count = 0usize;
+    let mut disk_data_count = extra_data.len();
+
     let final_output = match pack_mode {
         PackMode::Onefile => {
             let rt_entries = collect_runtime_entries_embedded(&runtime, runtime_trim)?;
@@ -662,16 +669,23 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
                 if extra_data_paths.contains(&asset.rel_path) {
                     continue;
                 }
+                let is_virtual =
+                    args.virtual_data && is_virtual_data_asset(&asset.rel_path, asset.is_native);
+                let kind = if is_virtual {
+                    virtual_count += 1;
+                    EntryKind::VirtualData
+                } else if asset.is_native {
+                    EntryKind::Native
+                } else {
+                    disk_data_count += 1;
+                    EntryKind::Data
+                };
                 inputs.push(InputEntry {
                     path: asset.rel_path.clone(),
-                    kind: if asset.is_native {
-                        EntryKind::Native
-                    } else {
-                        EntryKind::Data
-                    },
+                    kind,
                     codec_hint: Codec::Zstd,
                     source: InputSource::File(asset.source_path.clone()),
-                    executable: asset.executable,
+                    executable: asset.executable && !is_virtual,
                     module_name: None,
                     is_package: false,
                     rel_py_path: None,
@@ -711,16 +725,34 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
                 fs::remove_dir_all(&bundle_dir)?;
             }
             fs::create_dir_all(&bundle_dir)?;
+            let internal_dir = bundle_dir.join("_internal");
+            fs::create_dir_all(&internal_dir)?;
 
             // 1) Copy minimal embedded runtime DLLs/SOs (no `python.exe`, no `python3XX.zip`, no `.py`).
-            copy_runtime_embedded(&runtime, &bundle_dir.join("runtime"), runtime_trim)?;
+            copy_runtime_embedded(&runtime, &internal_dir.join("runtime"), runtime_trim)?;
 
-            // 2) Copy native extensions, data files, and dist-info into `site/` (zero `.py` files).
-            let site_dir = bundle_dir.join("site");
-            fs::create_dir_all(&site_dir)?;
+            // 2) Pack virtual data (`*.dist-info/`, `tzdata/`) in `_internal/app.fopk` and copy disk assets into `_internal/site/`.
+            let site_dir = internal_dir.join("site");
             for asset in &analysis.assets {
                 if extra_data_paths.contains(&asset.rel_path) {
                     continue;
+                }
+                if args.virtual_data && is_virtual_data_asset(&asset.rel_path, asset.is_native) {
+                    virtual_count += 1;
+                    inputs.push(InputEntry {
+                        path: asset.rel_path.clone(),
+                        kind: EntryKind::VirtualData,
+                        codec_hint: Codec::Zstd,
+                        source: InputSource::File(asset.source_path.clone()),
+                        executable: false,
+                        module_name: None,
+                        is_package: false,
+                        rel_py_path: None,
+                    });
+                    continue;
+                }
+                if !asset.is_native {
+                    disk_data_count += 1;
                 }
                 let dst = site_dir.join(asset.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
                 if let Some(p) = dst.parent() {
@@ -740,13 +772,13 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
                 fs::copy(&item.source_path, &dst)?;
             }
 
-            // 3) Copy stub executable + write `app.fopk` containing in-memory bytecode.
+            // 3) Copy stub executable + write `_internal/app.fopk` containing bytecode and virtual data.
             let exe_out = bundle_dir.join(&exe_name);
             fs::copy(&stub_path, &exe_out)?;
             #[cfg(unix)]
             fast_onepack_archive::set_executable_bit(&exe_out)?;
 
-            let fopk_out = bundle_dir.join("app.fopk");
+            let fopk_out = internal_dir.join("app.fopk");
             write_archive(&fopk_out, None, manifest_template, inputs, args.zstd_level)?;
             bundle_root_override.clone().unwrap_or(bundle_dir)
         }
@@ -787,12 +819,6 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
 
     let output_bytes = path_size_bytes(&final_output);
     let native_count = analysis.assets.iter().filter(|a| a.is_native).count();
-    let data_count = analysis
-        .assets
-        .iter()
-        .filter(|a| !a.is_native && !extra_data_paths.contains(&a.rel_path))
-        .count()
-        + extra_data.len();
 
     println!("fast-onepack build succeeded!");
     println!(
@@ -807,10 +833,20 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
     );
     println!("  entry           : {:?} {entry_spec}", entry_kind);
     println!(
-        "  contents        : {} bytecode modules, {} native libs, {} data/dist-info files",
+        "  contents        : {} bytecode modules, {} native libs, {} data files, {} virtual data files",
         analysis.modules.len(),
         native_count,
-        data_count
+        disk_data_count,
+        virtual_count
+    );
+    println!(
+        "  virtual data    : {} ({} files packed in archive)",
+        if args.virtual_data {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        virtual_count
     );
     if args.small {
         if args.zstd_level == 19 {
@@ -1178,6 +1214,17 @@ fn compute_runtime_trim_options(
     }
 }
 
+fn is_virtual_data_asset(rel_path: &str, is_native: bool) -> bool {
+    if is_native {
+        return false;
+    }
+    let norm = rel_path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let first_segment = lower.split('/').next().unwrap_or("");
+    first_segment.ends_with(".dist-info") || lower.starts_with("tzdata/")
+}
+
 fn build_uvicorn_options(workers: u16) -> Vec<String> {
     if workers > 1 {
         vec!["--workers".to_string(), workers.to_string()]
@@ -1356,5 +1403,34 @@ mod tests {
         assert_eq!(path_size_bytes(&f1), 100);
         assert_eq!(path_size_bytes(&tmp), 150);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_virtual_data_asset_matches_dist_info_and_tzdata_only() {
+        assert!(is_virtual_data_asset(
+            "fastapi-0.115.0.dist-info/METADATA",
+            false
+        ));
+        assert!(is_virtual_data_asset(
+            "FastAPI-0.115.0.DIST-INFO/licenses/LICENSE",
+            false
+        ));
+        assert!(is_virtual_data_asset(
+            "tzdata/zoneinfo/Asia/Shanghai",
+            false
+        ));
+        assert!(is_virtual_data_asset("tzdata/zones", false));
+        assert!(is_virtual_data_asset("tzdata\\zoneinfo\\UTC", false));
+
+        assert!(!is_virtual_data_asset(
+            "fastapi-0.115.0.dist-info/ext.pyd",
+            true
+        ));
+        assert!(!is_virtual_data_asset("tzdata/zoneinfo/native.dll", true));
+        assert!(!is_virtual_data_asset("certifi/cacert.pem", false));
+        assert!(!is_virtual_data_asset("assets/logo.png", false));
+        assert!(!is_virtual_data_asset("tzdata_extra/file.txt", false));
+        assert!(!is_virtual_data_asset("pkg/sub.dist-info/METADATA", false));
+        assert!(!is_virtual_data_asset("tzdata", false));
     }
 }

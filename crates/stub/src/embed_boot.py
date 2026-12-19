@@ -27,11 +27,217 @@ def _dirname(rel: str) -> str:
     return "" if idx == -1 else rel[:idx]
 
 
+def _to_virtual_rel(path: str, site_dir: str) -> str | None:
+    norm_path = path.replace("\\", "/")
+    norm_root = site_dir.replace("\\", "/").rstrip("/")
+    prefix = norm_root + "/"
+    if sys.platform == "win32":
+        if not norm_path.lower().startswith(prefix.lower()):
+            return None
+    elif not norm_path.startswith(prefix):
+        return None
+    return norm_path[len(prefix) :]
+
+
+def _parse_virtual_data_index(text: str) -> tuple[set[str], dict[str, set[str]]]:
+    files: set[str] = set()
+    children: dict[str, set[str]] = {}
+    for raw in text.splitlines():
+        rel = raw.strip("/")
+        if not rel:
+            continue
+        files.add(rel)
+        parent = ""
+        for part in rel.split("/"):
+            bucket = children.get(parent)
+            if bucket is None:
+                bucket = set()
+                children[parent] = bucket
+            bucket.add(part)
+            parent = part if not parent else parent + "/" + part
+    return files, children
+
+
+_VIRTUAL_DIST_CLASS = None
+
+
+def _get_virtual_dist_class():
+    global _VIRTUAL_DIST_CLASS
+    if _VIRTUAL_DIST_CLASS is not None:
+        return _VIRTUAL_DIST_CLASS
+    import importlib.metadata
+    import pathlib
+
+    class _FastOnepackDistribution(importlib.metadata.Distribution):
+        def __init__(self, dist_dir_rel: str, site_dir: str) -> None:
+            self._dist_rel = dist_dir_rel
+            self._site_dir = site_dir
+
+        def read_text(self, filename: str) -> str | None:
+            norm = filename.replace("\\", "/").lstrip("/") if filename else ""
+            while norm.startswith("./"):
+                norm = norm[2:]
+            rel = f"{self._dist_rel}/{norm}" if norm else self._dist_rel
+            if rel not in _VIRTUAL_DATA:
+                return None
+            return _fast_onepack.read_data(rel).decode("utf-8", errors="replace")
+
+        def locate_file(self, path):
+            return pathlib.Path(self._site_dir) / path
+
+        @property
+        def _normalized_name(self):
+            stem = self._dist_rel[: -len(".dist-info")]
+            pkg_part = stem.partition("-")[0]
+            if pkg_part:
+                return importlib.metadata.Prepared.normalize(pkg_part)
+            return super()._normalized_name
+
+    _VIRTUAL_DIST_CLASS = _FastOnepackDistribution
+    return _VIRTUAL_DIST_CLASS
+
+
+class _VirtualTraversable:
+    def __init__(self, rel_path: str, site_dir: str) -> None:
+        self._rel = rel_path.strip("/")
+        self._site_dir = site_dir
+
+    def _disk_path(self) -> str:
+        return _join(self._site_dir, self._rel)
+
+    @property
+    def name(self) -> str:
+        if not self._rel:
+            idx = self._site_dir.rstrip(_SEP).rfind(_SEP)
+            return self._site_dir if idx == -1 else self._site_dir.rstrip(_SEP)[idx + 1 :]
+        idx = self._rel.rfind("/")
+        return self._rel if idx == -1 else self._rel[idx + 1 :]
+
+    def is_file(self) -> bool:
+        if self._rel in _VIRTUAL_DATA:
+            return True
+        import os
+
+        return os.path.isfile(self._disk_path())
+
+    def is_dir(self) -> bool:
+        if self._rel in _VIRTUAL_CHILDREN:
+            return True
+        import os
+
+        return os.path.isdir(self._disk_path())
+
+    def iterdir(self):
+        names = set(_VIRTUAL_CHILDREN.get(self._rel, ()))
+        disk = self._disk_path()
+        import os
+
+        if os.path.isdir(disk):
+            try:
+                names.update(os.listdir(disk))
+            except OSError:
+                pass
+        for name in sorted(names):
+            child_rel = name if not self._rel else self._rel + "/" + name
+            yield _VirtualTraversable(child_rel, self._site_dir)
+
+    def joinpath(self, *descendants):
+        parts = [p for p in self._rel.split("/") if p]
+        for raw in descendants:
+            sub = str(raw).replace("\\", "/")
+            for seg in sub.split("/"):
+                if not seg or seg == ".":
+                    continue
+                if seg == "..":
+                    if parts:
+                        parts.pop()
+                else:
+                    parts.append(seg)
+        return _VirtualTraversable("/".join(parts), self._site_dir)
+
+    def __truediv__(self, other):
+        return self.joinpath(other)
+
+    def open(self, mode: str = "r", *args, **kwargs):
+        if self._rel in _VIRTUAL_DATA:
+            if any(ch in mode for ch in ("w", "a", "x", "+")):
+                raise OSError(f"read-only virtual archive entry: {self._rel}")
+            import io
+
+            bio = io.BytesIO(_fast_onepack.read_data(self._rel))
+            if "b" in mode:
+                return bio
+            if not args:
+                kwargs.setdefault("encoding", "utf-8")
+            return io.TextIOWrapper(bio, *args, **kwargs)
+        return open(self._disk_path(), mode, *args, **kwargs)
+
+    def read_bytes(self) -> bytes:
+        if self._rel in _VIRTUAL_DATA:
+            return _fast_onepack.read_data(self._rel)
+        with open(self._disk_path(), "rb") as fh:
+            return fh.read()
+
+    def read_text(self, encoding: str | None = "utf-8", errors: str | None = None) -> str:
+        with self.open("r", encoding=encoding, errors=errors) as fh:
+            return fh.read()
+
+    def __str__(self) -> str:
+        return self._disk_path()
+
+    def __repr__(self) -> str:
+        return f"_VirtualTraversable({self._rel!r})"
+
+
+class _VirtualResourceReader:
+    def __init__(self, pkg_rel: str, site_dir: str) -> None:
+        self._pkg_rel = pkg_rel
+        self._site_dir = site_dir
+
+    def files(self):
+        return _VirtualTraversable(self._pkg_rel, self._site_dir)
+
+    def open_resource(self, resource: str):
+        return self.files().joinpath(resource).open("rb")
+
+    def is_resource(self, path: str) -> bool:
+        return self.files().joinpath(path).is_file()
+
+    def contents(self):
+        return (entry.name for entry in self.files().iterdir())
+
+    def resource_path(self, resource: str) -> str:
+        rel = f"{self._pkg_rel}/{resource}" if self._pkg_rel else resource
+        rel = rel.replace("\\", "/").strip("/")
+        if rel in _VIRTUAL_DATA:
+            raise FileNotFoundError(rel)
+        return _join(self._site_dir, rel)
+
+
+class _VirtualNamespaceLoader:
+    def __init__(self, pkg_rel: str, site_dir: str) -> None:
+        self._pkg_rel = pkg_rel
+        self._site_dir = site_dir
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module) -> None:
+        pass
+
+    def is_package(self, fullname: str) -> bool:
+        return True
+
+    def get_resource_reader(self, fullname: str):
+        return _VirtualResourceReader(self._pkg_rel, self._site_dir)
+
+
 class FastOnepackLoader:
     def __init__(self, fullname: str, is_pkg: bool, rel_py_path: str, site_dir: str) -> None:
         self._fullname = fullname
         self._is_pkg = is_pkg
         self._rel_py_path = rel_py_path
+        self._site_dir = site_dir
         self.path = _join(site_dir, rel_py_path)
 
     def create_module(self, spec):
@@ -54,12 +260,18 @@ class FastOnepackLoader:
         return self._is_pkg
 
     def get_data(self, path: str) -> bytes:
+        rel = _to_virtual_rel(path, self._site_dir)
+        if rel is not None and rel in _VIRTUAL_DATA:
+            return _fast_onepack.read_data(rel)
         with open(path, "rb") as fh:
             return fh.read()
 
     def get_resource_reader(self, fullname: str):
         if not self._is_pkg or fullname != self._fullname:
             return None
+        pkg_rel = _dirname(self._rel_py_path)
+        if pkg_rel in _VIRTUAL_CHILDREN:
+            return _VirtualResourceReader(pkg_rel, self._site_dir)
         from importlib.resources.readers import FileReader
 
         return FileReader(self)
@@ -82,9 +294,16 @@ class FastOnepackFinder:
     def find_spec(self, fullname: str, path=None, target=None):
         info = self._modules.get(fullname)
         if info is None:
-            if fullname in self._namespaces:
-                spec = _frozen_importlib.ModuleSpec(fullname, None, is_package=True)
-                ns_dir = _join(self._site_dir, fullname.replace(".", "/"))
+            ns_rel = fullname.replace(".", "/")
+            in_virtual_ns = ns_rel in _VIRTUAL_CHILDREN and not any(
+                seg.endswith(".dist-info") for seg in ns_rel.split("/")
+            )
+            if fullname in self._namespaces or in_virtual_ns:
+                loader = (
+                    _VirtualNamespaceLoader(ns_rel, self._site_dir) if in_virtual_ns else None
+                )
+                spec = _frozen_importlib.ModuleSpec(fullname, loader, is_package=True)
+                ns_dir = _join(self._site_dir, ns_rel)
                 spec.submodule_search_locations = [ns_dir]
                 return spec
             return None
@@ -103,6 +322,41 @@ class FastOnepackFinder:
             spec.submodule_search_locations = [_join(self._site_dir, pkg_rel_dir)]
         return spec
 
+    def find_distributions(self, context=None):
+        if not _VIRTUAL_DIST_DIRS:
+            return
+        import importlib.metadata
+
+        if context is None:
+            context = importlib.metadata.DistributionFinder.Context()
+        paths = getattr(context, "path", None)
+        if paths is not None and self._site_dir not in paths:
+            norm_site = self._site_dir.replace("\\", "/").rstrip("/")
+            if sys.platform == "win32":
+                norm_site = norm_site.lower()
+            matched_path = False
+            for p in paths:
+                norm_p = str(p).replace("\\", "/").rstrip("/")
+                if sys.platform == "win32":
+                    norm_p = norm_p.lower()
+                if norm_p == norm_site:
+                    matched_path = True
+                    break
+            if not matched_path:
+                return
+        dist_cls = _get_virtual_dist_class()
+        target_name = getattr(context, "name", None)
+        if target_name is None:
+            for dist_dir in _VIRTUAL_DIST_DIRS:
+                yield dist_cls(dist_dir, self._site_dir)
+            return
+        prepared = importlib.metadata.Prepared(target_name)
+        for dist_dir in _VIRTUAL_DIST_DIRS:
+            stem = dist_dir[: -len(".dist-info")]
+            pkg_part = stem.partition("-")[0]
+            if importlib.metadata.Prepared.normalize(pkg_part) == prepared.normalized:
+                yield dist_cls(dist_dir, self._site_dir)
+
 
 def _parse_index_tsv(text: str) -> dict:
     modules = {}
@@ -120,6 +374,10 @@ _RUNTIME_DIR = _fast_onepack.runtime_dir()
 _EXE_PATH = _fast_onepack.exe_path()
 
 _MODULES = _parse_index_tsv(_fast_onepack.index_tsv())
+_VIRTUAL_DATA, _VIRTUAL_CHILDREN = _parse_virtual_data_index(_fast_onepack.data_index())
+_VIRTUAL_DIST_DIRS = sorted(
+    name for name in _VIRTUAL_CHILDREN.get("", ()) if name.endswith(".dist-info")
+)
 if _SITE_DIR not in sys.path:
     sys.path.insert(0, _SITE_DIR)
 sys.meta_path.insert(0, FastOnepackFinder(_SITE_DIR, _MODULES))

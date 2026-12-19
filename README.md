@@ -32,7 +32,7 @@ fast-onepack build examples/pyside6_demo/app.py --venv .venv-gui --windowed --mo
 # 3. Package a FastAPI + Pydantic service (entry-kind auto-detected as `asgi` when `--entry` has `:`)
 fast-onepack build examples/fastapi_demo/app.py --entry app:app --venv .venv --mode onefile --name demo-api
 
-# Or directory mode (zero first-run extraction)
+# Or directory mode (zero first-run extraction; outputs `<app>.exe` + `_internal/{runtime,site,app.fopk}`)
 fast-onepack build examples/fastapi_demo/app.py --entry app:app --venv .venv --mode onedir --name demo-api
 
 # Run with multiple uvicorn workers (Windows & Linux spawn-safe via native --multiprocessing-fork)
@@ -61,7 +61,8 @@ fast-onepack inspect dist/demo-api.exe
 
 - **Rules**: `tkinter`, `customtkinter`, `pyside6`, `pyqt6`, `pillow`, `requests`, `certifi`, `numpy`, `cryptography`, `fastapi`, `starlette`, `pydantic`, `uvicorn`, `anyio`, `httptools`, `fast_logd`, `fast_gmssld`.
 - **Native sibling `*.libs/` directories**: Rules support `include_libs_dirs` (case-insensitive matching), bundling delvewheel/auditwheel directories such as `numpy.libs/`, `pillow.libs/`, and `cryptography.libs/` alongside package data while trimming test/header/dev assets.
-- **`importlib.resources`**: `FastOnepackLoader` exposes `path` and `get_resource_reader()` backed by `importlib.resources.readers.FileReader`, so packages like `certifi` (`files("certifi").joinpath("cacert.pem")`) resolve directly to extracted on-disk files.
+- **`importlib.resources` & virtual metadata/tzdata**: By default (`virtual_data = true`), `*.dist-info/` and `tzdata/` files are packed inside `FOPK` as `virtual_data` entries and served in-memory via `_fast_onepack.read_data` (`importlib.metadata` and `importlib.resources.files()` / `zoneinfo`) with zero disk extraction in both `--onefile` and `--onedir`. Native libraries, `certifi/cacert.pem`, and `--add-data` files stay on disk so C APIs like `certifi.where()` keep working via `FileReader` / mixed disk fallback.
+- **Consolidated `--mode onedir` layout**: Writes `<app>.exe` (and any `--extra-bin`) alongside `_internal/{runtime,site,app.fopk}` (`Contents/MacOS/_internal/` on macOS `.app` bundles), while the stub remains backward-compatible with the legacy flat `exe_dir/{runtime,site,app.fopk}` layout when `_internal/app.fopk` is absent.
 
 ## Key Flags
 
@@ -81,6 +82,7 @@ fast-onepack inspect dist/demo-api.exe
 - `--keep-all-qt`: Disable on-demand `goblin` dependency-closure pruning of `PySide6` / `PyQt6`.
 - `--keep-translations`: Retain Qt `translations/*.qm` files when pruning `PySide6` / `PyQt6`.
 - `--keep-opengl-sw`: Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6` / `PyQt6`.
+- `--no-virtual-data` (config `virtual_data = false`): Extract `*.dist-info/` and `tzdata/` files to disk instead of packing them in-memory as `virtual_data` archive entries (virtual data is enabled by default).
 - `--extra-bin PATH`: Copy companion executables beside the output binary.
 
 ## Benchmarks (Windows 11 x64)

@@ -124,6 +124,7 @@ pub(crate) struct BuildConfig {
     pub add_data: Option<Vec<String>>,
     #[serde(alias = "extra_bin")]
     pub extra_bins: Option<Vec<PathBuf>>,
+    pub virtual_data: Option<bool>,
     pub zstd_level: Option<i32>,
 }
 
@@ -186,6 +187,7 @@ pub(crate) struct ResolvedBuildArgs {
     pub bundle_id: Option<String>,
     pub add_data: Vec<String>,
     pub extra_bins: Vec<PathBuf>,
+    pub virtual_data: bool,
     pub zstd_level: i32,
 }
 
@@ -297,6 +299,7 @@ impl BuildConfig {
             bundle_id,
             add_data,
             extra_bins,
+            virtual_data,
             zstd_level,
         );
 
@@ -363,6 +366,7 @@ impl BuildConfig {
             bundle_id: cli.bundle_id,
             add_data: non_empty_strings(cli.add_data),
             extra_bins: non_empty_paths(cli.extra_bins),
+            virtual_data: cli.no_virtual_data.then_some(false),
             zstd_level: cli.zstd_level,
         }
     }
@@ -422,6 +426,7 @@ impl BuildConfig {
             bundle_id: self.bundle_id,
             add_data: self.add_data.unwrap_or_default(),
             extra_bins: self.extra_bins.unwrap_or_default(),
+            virtual_data: self.virtual_data.unwrap_or(true),
             zstd_level,
         })
     }
@@ -1052,5 +1057,41 @@ hidden_imports = ["cfg_mod"]
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn virtual_data_defaults_true_and_respects_config_and_no_virtual_data_flag() {
+        let empty = temp_dir("vdata-default");
+        let (default_res, _) = resolve_build_args(parse_build(&["app.py"]), &empty).unwrap();
+        assert!(default_res.virtual_data);
+
+        let (cli_off, _) =
+            resolve_build_args(parse_build(&["app.py", "--no-virtual-data"]), &empty).unwrap();
+        assert!(!cli_off.virtual_data);
+
+        let root = temp_dir("vdata-cfg");
+        fs::write(
+            root.join("fast-onepack.toml"),
+            "entry_file = \"app.py\"\nvirtual_data = false\n",
+        )
+        .unwrap();
+        let (cfg_off, _) = resolve_build_args(parse_build(&[]), &root).unwrap();
+        assert!(!cfg_off.virtual_data);
+
+        let root_on = temp_dir("vdata-cfg-on");
+        fs::write(
+            root_on.join("fast-onepack.toml"),
+            "entry_file = \"app.py\"\nvirtual_data = true\n",
+        )
+        .unwrap();
+        let (cfg_on, _) = resolve_build_args(parse_build(&[]), &root_on).unwrap();
+        assert!(cfg_on.virtual_data);
+        let (cfg_overridden, _) =
+            resolve_build_args(parse_build(&["--no-virtual-data"]), &root_on).unwrap();
+        assert!(!cfg_overridden.virtual_data);
+
+        let _ = fs::remove_dir_all(&empty);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root_on);
     }
 }

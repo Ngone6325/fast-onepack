@@ -71,6 +71,7 @@ pub enum EntryKind {
     Runtime,
     Native,
     Data,
+    VirtualData,
     Bytecode,
 }
 
@@ -213,7 +214,7 @@ pub fn write_archive(
                 ch.entry.executable,
                 ch.entry.symlink_target.as_deref(),
             )),
-            EntryKind::Bytecode => {}
+            EntryKind::Bytecode | EntryKind::VirtualData => {}
         }
     }
     rt_items.sort_unstable_by_key(|t| t.0);
@@ -931,6 +932,91 @@ mod tests {
         assert_eq!(ma.extract_hash, mb.extract_hash);
         assert_eq!(mb.runtime_hash, mc.runtime_hash);
         assert_ne!(mb.extract_hash, mc.extract_hash);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn virtual_data_is_ignored_by_hashes_and_skipped_during_extraction() {
+        let tmp = temp_dir("virtual-data");
+        let a = tmp.join("a.fopk");
+        let b = tmp.join("b.fopk");
+
+        let mk_inputs = |vdata: &[u8]| {
+            vec![
+                InputEntry {
+                    path: "rt.dll".into(),
+                    kind: EntryKind::Runtime,
+                    codec_hint: Codec::Raw,
+                    source: InputSource::Bytes(b"R1".to_vec()),
+                    executable: true,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+                InputEntry {
+                    path: "ext.pyd".into(),
+                    kind: EntryKind::Native,
+                    codec_hint: Codec::Raw,
+                    source: InputSource::Bytes(b"N1".to_vec()),
+                    executable: true,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+                InputEntry {
+                    path: "certifi/cacert.pem".into(),
+                    kind: EntryKind::Data,
+                    codec_hint: Codec::Raw,
+                    source: InputSource::Bytes(b"PEM".to_vec()),
+                    executable: false,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+                InputEntry {
+                    path: "demo-1.0.dist-info/METADATA".into(),
+                    kind: EntryKind::VirtualData,
+                    codec_hint: Codec::Zstd,
+                    source: InputSource::Bytes(vdata.to_vec()),
+                    executable: false,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+            ]
+        };
+
+        let payload_a = b"Name: demo\nVersion: 1.0\n".repeat(10);
+        let payload_b = b"Name: demo\nVersion: 2.0\n".repeat(10);
+        let ma = write_archive(&a, None, sample_manifest(), mk_inputs(&payload_a), 3).unwrap();
+        let mb = write_archive(&b, None, sample_manifest(), mk_inputs(&payload_b), 3).unwrap();
+
+        assert_eq!(ma.runtime_hash, mb.runtime_hash);
+        assert_eq!(ma.extract_hash, mb.extract_hash);
+
+        let reader = ArchiveReader::open(&a).unwrap();
+        let v_entry = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::VirtualData)
+            .unwrap();
+        let json = serde_json::to_string(v_entry).unwrap();
+        assert!(json.contains("\"kind\":\"virtual_data\""), "json={json}");
+        assert_eq!(reader.read_entry(v_entry).unwrap(), payload_a);
+
+        let extract_dir = tmp.join("site-cache");
+        assert!(
+            reader
+                .extract_matching_cached(&extract_dir, |e| {
+                    matches!(e.kind, EntryKind::Native | EntryKind::Data)
+                })
+                .unwrap()
+        );
+        assert!(extract_dir.join("ext.pyd").is_file());
+        assert!(extract_dir.join("certifi").join("cacert.pem").is_file());
+        assert!(!extract_dir.join("demo-1.0.dist-info").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

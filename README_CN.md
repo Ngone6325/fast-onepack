@@ -17,7 +17,8 @@
   - 自动匹配目标平台与 Python 版本，校验 `SHA256SUMS` 并本地缓存；基于导入依赖闭包按需裁剪标准库 `.pyc`（保留启动依赖、全部 `encodings.*` 及 `stringprep`/`unicodedata`）与可选原生/GUI 库（`OpenSSL`/`_ssl`/`_hashlib`、`_decimal`、`_lzma`/`_bz2`、`_ctypes`/`libffi`、`sqlite3`、`xml`/`pyexpat`、`tcl/tix8.4.3`），并省略清单 JSON 中的默认 `false` 布尔字段；
   - 检测到 `tkinter` / `_tkinter` / `turtle` / `customtkinter` 时自动保留 `tcl/`、`tk`、`_tkinter` 与 `Lib/tkinter` 并使用独立的 `-tk` 字节码缓存，启动时自动设置 `TCL_LIBRARY`、`TK_LIBRARY`；
   - 检测到 `PySide6` / `PyQt6` 时自动收集完整包与插件，并在启动时自动配置 `QT_PLUGIN_PATH`、`QML2_IMPORT_PATH` 与 Windows DLL 搜索路径。
-- **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；内置 `tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`pillow`、`requests`、`certifi`、`numpy`、`cryptography`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld` TOML 规则；支持 `include_libs_dirs` 自动收集 `numpy.libs/`、`pillow.libs/`、`cryptography.libs/` 等同级原生库目录（大小写不敏感匹配）；`FastOnepackLoader` 实现 `get_resource_reader()`（基于 `importlib.resources.readers.FileReader`），确保 `certifi.where()` 等 `importlib.resources` 调用直接指向落盘资源文件。
+- **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；内置 `tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`pillow`、`requests`、`certifi`、`numpy`、`cryptography`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld` TOML 规则；支持 `include_libs_dirs` 自动收集 `numpy.libs/`、`pillow.libs/`、`cryptography.libs/` 等同级原生库目录（大小写不敏感匹配）；默认启用内存虚拟数据（`virtual_data = true`），将 `*.dist-info/` 与 `tzdata/` 打包进 `FOPK`（`virtual_data` 条目）并通过 `_fast_onepack.read_data` 内存直读（`importlib.metadata` / `importlib.resources.files()` / `zoneinfo` 在 `--onefile` 与 `--onedir` 下均零落盘）；原生库、`certifi/cacert.pem` 与 `--add-data` 保持落盘并通过 `FileReader` / 混合回退正常解析。
+- **紧凑 `--mode onedir` 目录布局**：输出 `<app>.exe`（及 `--extra-bin`）与 `_internal/{runtime,site,app.fopk}`（macOS `.app` 位于 `Contents/MacOS/_internal/`）；当不存在 `_internal/app.fopk` 时，启动器仍向后兼容旧版平铺 `exe_dir/{runtime,site,app.fopk}` 布局。
 - **声明式项目配置文件（`fast-onepack.toml` / `pyproject.toml`）**：支持 `--config <PATH>` 与 `--profile <NAME>`，省略 `--config` 时按顺序自动发现 `cwd/fast-onepack.toml` → `entry_dir/fast-onepack.toml` → `cwd/pyproject.toml`（仅含 `[tool.fast-onepack]`）→ `entry_dir/pyproject.toml`；支持所有 `BuildArgs` 字段（含 `site_dir`/`src`/`hidden_import`/`include_package`/`exclude`/`rules`/`copyright`/`extra_bin` 别名）并拒绝未知键；配置内相对路径（含 `add_data` 的 SRC）按配置文件目录解析；CLI 参数始终优先且默认参数不会覆盖配置，配置已指定 `entry_file` 时可零位置参数直接执行 `fast-onepack build`。示例见 [examples/tkinter_demo/fast-onepack.toml](examples/tkinter_demo/fast-onepack.toml)。
 
 - **常用新增参数**：
@@ -29,6 +30,7 @@
   - `--macos-bundle` / `--bundle-id`：生成 macOS `.app` bundle（macOS 目标配合 `--windowed` 时自动启用）；
   - `--keep-all-stdlib`：关闭标准库 `.pyc` 与可选原生/GUI 库（`OpenSSL`/`unicodedata`/`_decimal`/`_lzma`/`_bz2`/`_ctypes`/`sqlite3`/`xml`/`tkinter`/`tix8.4.3`）按需裁剪；
   - `--keep-tix`：在使用 `tkinter` 时保留 `tcl/tix8.4.3` 组件（默认剔除，消除 Tkinter `onedir` 最后 1 个残留 `WmDefault.py`）；
+  - `--no-virtual-data`（配置 `virtual_data = false`）：关闭默认的内存虚拟数据打包，将 `*.dist-info/` 与 `tzdata/` 改回落盘提取；
   - `--small`：以最小体积为目标打包（未显式传入 `--zstd-level` 时默认使用 zstd level `19`，显式传入时以 `--zstd-level` 为准）；
   - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 默认结合 `exclude_asset_prefixes` 与 `goblin` 动态库依赖闭包做**按需模块裁剪**（`PySide6` 纯 `QtWidgets` 单文件由 `85.13 MiB` 压至 `31.61 MiB`，叠加导入闭包与 `--small` 后进一步压至 `26.44 MiB` / `22.13 MiB`）；可通过 `--keep-all-qt`、`--keep-translations`、`--keep-opengl-sw` 按需保留。
 
