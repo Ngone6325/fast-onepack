@@ -71,7 +71,6 @@ jobs:
   build-musl:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    container: alpine:3.23
     strategy:
       fail-fast: false
       matrix:
@@ -83,36 +82,43 @@ jobs:
             target: aarch64-unknown-linux-musl
             interp: ld-musl-aarch64.so.1
     steps:
-      - name: Install Alpine build dependencies
-        run: |
-          apk add --no-cache build-base perl linux-headers libgcc libstdc++ libc6-compat ca-certificates git curl bash tar rust cargo
       - uses: actions/checkout@v4
-      - name: Build release binaries (dynamic musl)
+      - name: Build and package release binaries (dynamic musl)
         shell: bash
         env:
-          RUSTFLAGS: "-C target-feature=-crt-static"
+          TARGET: ${{ matrix.target }}
+          INTERP: ${{ matrix.interp }}
         run: |
           set -euo pipefail
-          rustc -vV
-          cargo build --release --workspace
-          readelf -l target/release/fast-onepack-stub > /tmp/stub-phdrs.txt
-          cat /tmp/stub-phdrs.txt
-          grep -q 'DYNAMIC' /tmp/stub-phdrs.txt
-          grep -q '${{ matrix.interp }}' /tmp/stub-phdrs.txt
-      - name: Package archive (musl)
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p pkg dist
-          cp target/release/fast-onepack pkg/
-          cp target/release/fast-onepack-stub pkg/
-          cp LICENSE README.md README_CN.md pkg/
-          chmod +x pkg/fast-onepack pkg/fast-onepack-stub
-          tar -czf "dist/fast-onepack-${{ matrix.target }}.tar.gz" -C pkg .
+          mkdir -p artifacts
+          docker run --rm \
+            -e RUSTFLAGS="-C target-feature=-crt-static" \
+            -e TARGET="$TARGET" \
+            -e INTERP="$INTERP" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD:/work" \
+            -w /work \
+            alpine:3.23 \
+            sh -euxc '
+              trap "chown -R \"$HOST_UID:$HOST_GID\" /work/artifacts /work/target 2>/dev/null || true" EXIT
+              apk add --no-cache build-base perl linux-headers libgcc libstdc++ libc6-compat ca-certificates git curl bash tar rust cargo
+              rustc -vV
+              cargo build --release --workspace
+              readelf -l target/release/fast-onepack-stub > /tmp/stub-phdrs.txt
+              cat /tmp/stub-phdrs.txt
+              grep -q "DYNAMIC" /tmp/stub-phdrs.txt
+              grep -q "$INTERP" /tmp/stub-phdrs.txt
+              rm -rf /tmp/pkg
+              mkdir -p /tmp/pkg /work/artifacts
+              cp target/release/fast-onepack target/release/fast-onepack-stub LICENSE README.md README_CN.md /tmp/pkg/
+              chmod +x /tmp/pkg/fast-onepack /tmp/pkg/fast-onepack-stub
+              tar -czf "/work/artifacts/fast-onepack-${TARGET}.tar.gz" -C /tmp/pkg .
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: fast-onepack-${{ matrix.target }}
-          path: dist/*
+          path: artifacts/*
 
   publish:
     name: Publish GitHub Release
