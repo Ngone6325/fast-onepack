@@ -107,9 +107,13 @@ pub fn host_target() -> Result<&'static str> {
     return Ok("x86_64-pc-windows-msvc");
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     return Ok("aarch64-pc-windows-msvc");
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+    return Ok("x86_64-unknown-linux-musl");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
     return Ok("x86_64-unknown-linux-gnu");
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    return Ok("aarch64-unknown-linux-musl");
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(target_env = "musl")))]
     return Ok("aarch64-unknown-linux-gnu");
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return Ok("aarch64-apple-darwin");
@@ -137,6 +141,8 @@ pub fn is_supported_target(target: &str) -> bool {
             | "aarch64-pc-windows-msvc"
             | "x86_64-unknown-linux-gnu"
             | "aarch64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
+            | "aarch64-unknown-linux-musl"
             | "aarch64-apple-darwin"
             | "x86_64-apple-darwin"
     )
@@ -274,7 +280,7 @@ impl RuntimeTrimOptions {
 pub struct FetchOptions {
     /// Requested Python version, e.g. `"3.12"` or `"3.12.16"`.
     pub python_version: String,
-    /// Target triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
+    /// Target triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
     pub target: String,
     /// Optional pinned release tag (e.g. `"20261215"`). If `None`, uses latest release or local cache.
     pub release_tag: Option<String>,
@@ -1736,8 +1742,11 @@ mod tests {
     fn supported_targets_include_windows_linux_and_macos() {
         for target in [
             "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
             "aarch64-apple-darwin",
             "x86_64-apple-darwin",
         ] {
@@ -1748,6 +1757,8 @@ mod tests {
 
         for name in [
             "cpython-3.11.18+20261215-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+            "cpython-3.12.16+20261215-x86_64-unknown-linux-musl-install_only_stripped.tar.gz",
+            "cpython-3.12.16+20261215-aarch64-unknown-linux-musl-install_only_stripped.tar.gz",
             "cpython-3.13.18+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz",
             "cpython-3.12.16+20261215-x86_64-apple-darwin-install_only_stripped.tar.gz",
         ] {

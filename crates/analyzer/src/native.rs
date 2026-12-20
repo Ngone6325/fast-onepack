@@ -182,6 +182,8 @@ fn is_windows_system_dll(name: &str) -> bool {
 fn is_linux_system_so(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("libc.so")
+        || lower.starts_with("libc.musl-")
+        || lower.starts_with("ld-musl-")
         || lower.starts_with("libm.so")
         || lower.starts_with("libdl.so")
         || lower.starts_with("librt.so")
@@ -264,5 +266,26 @@ mod tests {
         );
         assert_eq!(normalize_dep_name("C:\\Windows\\foo.dll"), "foo.dll");
         assert_eq!(normalize_dep_name("libopenblas.so.0"), "libopenblas.so.0");
+    }
+
+    #[test]
+    fn is_linux_system_so_matches_glibc_and_musl_runtime_libs() {
+        for lib in [
+            "libc.so.6",
+            "ld-linux-x86-64.so.2",
+            "libc.musl-x86_64.so.1",
+            "libc.musl-aarch64.so.1",
+            "ld-musl-x86_64.so.1",
+            "ld-musl-aarch64.so.1",
+            "LIBC.MUSL-X86_64.SO.1",
+            "libgcc_s.so.1",
+            "libstdc++.so.6",
+            "libpython3.12.so.1.0",
+        ] {
+            assert!(is_linux_system_so(lib), "expected system SO: {lib}");
+        }
+        for other in ["libopenblas.so.0", "libssl.so.3", "libz.so.1"] {
+            assert!(!is_linux_system_so(other), "unexpected system SO: {other}");
+        }
     }
 }

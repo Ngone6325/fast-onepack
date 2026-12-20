@@ -177,6 +177,8 @@ pub(crate) struct BuildConfig {
     pub desktop_comment: Option<String>,
     pub deb_maintainer: Option<String>,
     pub deb_depends: Option<String>,
+    pub appimage: Option<bool>,
+    pub appimagetool: Option<PathBuf>,
     pub macos_bundle: Option<bool>,
     pub bundle_id: Option<String>,
     pub codesign: Option<String>,
@@ -265,6 +267,8 @@ pub(crate) struct ResolvedBuildArgs {
     pub desktop_comment: Option<String>,
     pub deb_maintainer: Option<String>,
     pub deb_depends: Option<String>,
+    pub appimage: bool,
+    pub appimagetool: Option<PathBuf>,
     pub macos_bundle: bool,
     pub bundle_id: Option<String>,
     pub codesign: Option<String>,
@@ -343,6 +347,9 @@ impl BuildConfig {
             *p = resolve_path(base_dir, p);
         }
         if let Some(p) = &mut self.signtool {
+            *p = resolve_path(base_dir, p);
+        }
+        if let Some(p) = &mut self.appimagetool {
             *p = resolve_path(base_dir, p);
         }
         if let Some(p) = &mut self.entitlements {
@@ -425,6 +432,8 @@ impl BuildConfig {
             desktop_comment,
             deb_maintainer,
             deb_depends,
+            appimage,
+            appimagetool,
             macos_bundle,
             bundle_id,
             codesign,
@@ -516,6 +525,8 @@ impl BuildConfig {
             desktop_comment: cli.desktop_comment,
             deb_maintainer: cli.deb_maintainer,
             deb_depends: cli.deb_depends,
+            appimage: true_only(cli.appimage),
+            appimagetool: cli.appimagetool,
             macos_bundle: true_only(cli.macos_bundle),
             bundle_id: cli.bundle_id,
             codesign: cli.codesign,
@@ -614,6 +625,8 @@ impl BuildConfig {
             desktop_comment: self.desktop_comment,
             deb_maintainer: self.deb_maintainer,
             deb_depends: self.deb_depends,
+            appimage: self.appimage.unwrap_or(false),
+            appimagetool: self.appimagetool,
             macos_bundle: self.macos_bundle.unwrap_or(false),
             bundle_id: self.bundle_id,
             codesign: self.codesign,
@@ -1518,6 +1531,39 @@ dmg = true
                 &root
             )
             .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn appimage_fields_merge_and_resolve_paths() {
+        let root = temp_dir("appimage-cfg");
+        fs::write(
+            root.join("fast-onepack.toml"),
+            "entry_file = \"app.py\"\nappimage = true\nappimagetool = \"tools/appimagetool\"\n",
+        )
+        .unwrap();
+
+        let (cfg_res, _) = resolve_build_args(parse_build(&[]), &root).unwrap();
+        assert!(cfg_res.appimage);
+        assert_eq!(cfg_res.appimagetool, Some(root.join("tools/appimagetool")));
+
+        let empty = temp_dir("appimage-cli");
+        let (defaults, _) = resolve_build_args(parse_build(&["app.py"]), &empty).unwrap();
+        assert!(!defaults.appimage);
+        assert_eq!(defaults.appimagetool, None);
+
+        let (cli_res, _) = resolve_build_args(
+            parse_build(&["app.py", "--appimage", "--appimagetool", "bin/appimagetool"]),
+            &empty,
+        )
+        .unwrap();
+        assert!(cli_res.appimage);
+        assert_eq!(
+            cli_res.appimagetool,
+            Some(PathBuf::from("bin/appimagetool"))
         );
 
         let _ = fs::remove_dir_all(&root);

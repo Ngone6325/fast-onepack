@@ -27,6 +27,7 @@ use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 
 mod config;
+mod linux_appimage;
 mod linux_deb;
 mod macos_bundle;
 mod win_res;
@@ -71,7 +72,7 @@ enum RuntimeAction {
         /// Python version (e.g. `3.12` or `3.12.16`).
         #[arg(long, default_value = "3.12")]
         python: String,
-        /// Target triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
+        /// Target triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
         #[arg(long)]
         target: Option<String>,
         /// Optional pinned python-build-standalone release tag (e.g. `20261215`).
@@ -231,7 +232,7 @@ struct BuildArgs {
     /// Explicitly use console subsystem launcher (default; mutually exclusive with `--windowed`).
     #[arg(long, conflicts_with = "windowed")]
     console: bool,
-    /// Application icon file (`.ico` on Windows PE resources; `.icns` for macOS `.app` bundle).
+    /// Application icon file (`.ico` on Windows PE resources; `.png` for Linux `--deb`/`--appimage`; `.icns` for macOS `.app` bundle).
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Optional startup splash image (`.bmp` or `.png`, displayed on Windows before Python finishes loading).
@@ -279,10 +280,16 @@ struct BuildArgs {
     /// Generate a Debian `.deb` package (Linux targets; works cross-platform).
     #[arg(long = "deb")]
     deb: bool,
-    /// FreeDesktop `.desktop` `Categories=` field (enables `.desktop` generation inside `--deb`).
+    /// Generate a Linux `AppImage` via `appimagetool` (Linux targets on Linux hosts only).
+    #[arg(long = "appimage")]
+    appimage: bool,
+    /// Explicit path to `appimagetool` (defaults to `PATH` lookup).
+    #[arg(long = "appimagetool")]
+    appimagetool: Option<PathBuf>,
+    /// FreeDesktop `.desktop` `Categories=` field (enables `.desktop` generation inside `--deb`; used by `--appimage`).
     #[arg(long = "desktop-categories")]
     desktop_categories: Option<String>,
-    /// FreeDesktop `.desktop` `Comment=` field (enables `.desktop` generation inside `--deb`).
+    /// FreeDesktop `.desktop` `Comment=` field (enables `.desktop` generation inside `--deb`; used by `--appimage`).
     #[arg(long = "desktop-comment")]
     desktop_comment: Option<String>,
     /// Debian `Maintainer` control field for `--deb`.
@@ -531,9 +538,29 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             );
         }
     }
-    if args.deb && !is_linux {
-        bail!("--deb requires a Linux target (got '{target}')");
+    if args.deb {
+        if !is_linux {
+            bail!("--deb requires a Linux target (got '{target}')");
+        }
+        if target.contains("musl") {
+            eprintln!(
+                "[fast-onepack] warning: --deb targeting '{target}' produces a dynamically linked musl binary; running on Debian/Ubuntu requires `apt install musl` (for /lib/ld-musl-*.so.1)"
+            );
+        }
     }
+    let resolved_appimagetool = if args.appimage {
+        if !is_linux {
+            bail!("--appimage requires a Linux target (got '{target}')");
+        }
+        if !cfg!(target_os = "linux") {
+            bail!("AppImage creation (--appimage) requires a Linux host");
+        }
+        Some(linux_appimage::find_appimagetool(
+            args.appimagetool.as_deref(),
+        )?)
+    } else {
+        None
+    };
     if args.codesign.is_some() {
         if !is_macos {
             bail!("--codesign requires a macOS target (got '{target}')");
@@ -849,7 +876,7 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         VcredistResolution::default()
     };
 
-    let max_glibc = if target.contains("linux") {
+    let max_glibc = if target.contains("linux") && !target.contains("musl") {
         scan_max_glibc_version(&analysis.assets)
     } else {
         None
@@ -1165,6 +1192,35 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         None
     };
 
+    let appimage_output = if args.appimage {
+        let appimage_ver = args
+            .product_version
+            .as_deref()
+            .or(args.file_version.as_deref());
+        let appimage_path = linux_appimage::write_appimage_package(
+            &args.out_dir,
+            &linux_appimage::AppImageSpec {
+                app_name: &app_name,
+                exe_name: &exe_name,
+                mode: pack_mode,
+                target: &target,
+                version: appimage_ver,
+                windowed,
+                desktop_categories: args.desktop_categories.as_deref(),
+                desktop_comment: args.desktop_comment.as_deref(),
+                icon_path: args.icon.as_deref(),
+                source_path: &final_output,
+                extra_onefile_bins: &extra_onefile_bins,
+                exec_paths: &bundle_exec_rels,
+                symlinks: &bundle_symlinks,
+                appimagetool: resolved_appimagetool.as_deref(),
+            },
+        )?;
+        Some(appimage_path)
+    } else {
+        None
+    };
+
     let d_total = t_total.elapsed();
 
     let output_bytes = path_size_bytes(&final_output);
@@ -1191,6 +1247,14 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             "  deb             : {} ({:.2} MiB)",
             deb_path.display(),
             deb_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    if let Some(appimage_path) = &appimage_output {
+        let appimage_bytes = path_size_bytes(appimage_path);
+        println!(
+            "  appimage        : {} ({:.2} MiB)",
+            appimage_path.display(),
+            appimage_bytes as f64 / (1024.0 * 1024.0)
         );
     }
     if let Some(dmg_path) = &dmg_output {
@@ -1947,6 +2011,8 @@ fn uv_python_platform(target: &str, manylinux: &str) -> Result<String> {
             }
             Ok(format!("aarch64-manylinux_{ml}"))
         }
+        "x86_64-unknown-linux-musl" => Ok("x86_64-unknown-linux-musl".to_string()),
+        "aarch64-unknown-linux-musl" => Ok("aarch64-unknown-linux-musl".to_string()),
         "aarch64-apple-darwin" => Ok("aarch64-apple-darwin".to_string()),
         "x86_64-apple-darwin" => Ok("x86_64-apple-darwin".to_string()),
         "x86_64-pc-windows-msvc" => Ok("x86_64-pc-windows-msvc".to_string()),
@@ -2127,10 +2193,10 @@ fn validate_stub_binary(path: &Path, target: &str) -> Result<()> {
         ("aarch64-pc-windows-msvc", goblin::Object::PE(pe)) => {
             pe.header.coff_header.machine == goblin::pe::header::COFF_MACHINE_ARM64
         }
-        ("x86_64-unknown-linux-gnu", goblin::Object::Elf(elf)) => {
+        ("x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl", goblin::Object::Elf(elf)) => {
             elf.header.e_machine == goblin::elf::header::EM_X86_64
         }
-        ("aarch64-unknown-linux-gnu", goblin::Object::Elf(elf)) => {
+        ("aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl", goblin::Object::Elf(elf)) => {
             elf.header.e_machine == goblin::elf::header::EM_AARCH64
         }
         ("aarch64-apple-darwin", goblin::Object::Mach(goblin::mach::Mach::Binary(m))) => {
@@ -2155,6 +2221,24 @@ fn validate_stub_binary(path: &Path, target: &str) -> Result<()> {
             "stub binary {} ({actual}) does not match target '{target}'",
             path.display()
         );
+    }
+    if target.ends_with("-musl")
+        && let goblin::Object::Elf(elf) = &obj
+        && !elf.program_headers.is_empty()
+    {
+        match elf.interpreter {
+            Some(interp) if interp.contains("ld-musl-") => {}
+            Some(interp) => bail!(
+                "stub binary {} uses ELF interpreter '{interp}', not musl ('ld-musl-*'); \
+                 rebuild fast-onepack-stub for '{target}' with RUSTFLAGS=\"-C target-feature=-crt-static\"",
+                path.display()
+            ),
+            None => bail!(
+                "stub binary {} appears to be statically linked (missing PT_INTERP); \
+                 fast-onepack requires a dynamically linked musl stub (rebuild with RUSTFLAGS=\"-C target-feature=-crt-static\")",
+                path.display()
+            ),
+        }
     }
     Ok(())
 }
@@ -2789,6 +2873,18 @@ mod tests {
             "aarch64-manylinux_2_17"
         );
         assert_eq!(
+            uv_python_platform("x86_64-unknown-linux-musl", "2_28").unwrap(),
+            "x86_64-unknown-linux-musl"
+        );
+        assert_eq!(
+            uv_python_platform("aarch64-unknown-linux-musl", "2_28").unwrap(),
+            "aarch64-unknown-linux-musl"
+        );
+        assert_eq!(
+            uv_python_platform("x86_64-unknown-linux-musl", "2.28").unwrap(),
+            "x86_64-unknown-linux-musl"
+        );
+        assert_eq!(
             uv_python_platform("aarch64-apple-darwin", "2_28").unwrap(),
             "aarch64-apple-darwin"
         );
@@ -3048,6 +3144,111 @@ mod tests {
                 .1
                 .as_deref(),
             Some("libpy.so.1.0")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_stub_binary_checks_musl_interpreter() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-cli-musl-stub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let make_elf_with_phdrs = |machine: u16, phdrs: &[(u32, &[u8])]| {
+            let ehdr_size = 64usize;
+            let phdr_size = 56usize;
+            let phdrs_total = phdrs.len() * phdr_size;
+            let mut data_off = ehdr_size + phdrs_total;
+            let mut out = vec![0u8; data_off];
+            out[0..4].copy_from_slice(b"\x7fELF");
+            out[4] = 2; // ELFCLASS64
+            out[5] = 1; // ELFDATA2LSB
+            out[6] = 1; // EV_CURRENT
+            out[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            out[18..20].copy_from_slice(&machine.to_le_bytes());
+            out[20..24].copy_from_slice(&1u32.to_le_bytes());
+            if !phdrs.is_empty() {
+                out[32..40].copy_from_slice(&(ehdr_size as u64).to_le_bytes());
+            }
+            out[52..54].copy_from_slice(&(ehdr_size as u16).to_le_bytes());
+            out[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes());
+            out[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+
+            for (idx, (p_type, payload)) in phdrs.iter().enumerate() {
+                let off = ehdr_size + idx * phdr_size;
+                let len = payload.len() as u64;
+                out[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+                out[off + 8..off + 16].copy_from_slice(&(data_off as u64).to_le_bytes());
+                out[off + 32..off + 40].copy_from_slice(&len.to_le_bytes());
+                out[off + 40..off + 48].copy_from_slice(&len.to_le_bytes());
+                out[off + 48..off + 56].copy_from_slice(&1u64.to_le_bytes());
+                out.extend_from_slice(payload);
+                data_off += payload.len();
+            }
+            out
+        };
+
+        // 1. Header-only synthetic ELFs (no program headers) stay accepted.
+        let hdr_only_x64 = tmp.join("hdr-x64");
+        fs::write(&hdr_only_x64, make_elf_with_phdrs(62, &[])).unwrap();
+        let hdr_only_arm = tmp.join("hdr-arm");
+        fs::write(&hdr_only_arm, make_elf_with_phdrs(183, &[])).unwrap();
+        assert!(validate_stub_binary(&hdr_only_x64, "x86_64-unknown-linux-musl").is_ok());
+        assert!(validate_stub_binary(&hdr_only_arm, "aarch64-unknown-linux-musl").is_ok());
+        assert!(validate_stub_binary(&hdr_only_x64, "aarch64-unknown-linux-musl").is_err());
+
+        // 2. Static musl ELF (PT_LOAD, no PT_INTERP) is rejected with -crt-static guidance.
+        let static_musl = tmp.join("static-musl");
+        fs::write(&static_musl, make_elf_with_phdrs(62, &[(1, b"\x90\x90")])).unwrap();
+        let err = validate_stub_binary(&static_musl, "x86_64-unknown-linux-musl")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PT_INTERP"), "{err}");
+        assert!(err.contains("-crt-static"), "{err}");
+
+        // 3. glibc PT_INTERP ELF is rejected for a musl target.
+        let glibc_stub = tmp.join("glibc-stub");
+        fs::write(
+            &glibc_stub,
+            make_elf_with_phdrs(62, &[(3, b"/lib64/ld-linux-x86-64.so.2\0")]),
+        )
+        .unwrap();
+        let err = validate_stub_binary(&glibc_stub, "x86_64-unknown-linux-musl")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ld-linux-x86-64.so.2"), "{err}");
+        assert!(err.contains("-crt-static"), "{err}");
+
+        // 4. Dynamic musl stubs with ld-musl-* PT_INTERP are accepted.
+        let musl_x64 = tmp.join("musl-x64");
+        fs::write(
+            &musl_x64,
+            make_elf_with_phdrs(62, &[(3, b"/lib/ld-musl-x86_64.so.1\0")]),
+        )
+        .unwrap();
+        let musl_arm = tmp.join("musl-arm");
+        fs::write(
+            &musl_arm,
+            make_elf_with_phdrs(183, &[(3, b"/lib/ld-musl-aarch64.so.1\0")]),
+        )
+        .unwrap();
+        assert!(validate_stub_binary(&musl_x64, "x86_64-unknown-linux-musl").is_ok());
+        assert!(validate_stub_binary(&musl_arm, "aarch64-unknown-linux-musl").is_ok());
+
+        // 5. Adjacent target-suffixed lookup works for musl.
+        let suffixed = tmp.join("fast-onepack-stub-x86_64-unknown-linux-musl");
+        fs::write(&suffixed, b"musl").unwrap();
+        assert_eq!(
+            find_adjacent_stub(
+                &tmp,
+                "x86_64-unknown-linux-musl",
+                "x86_64-unknown-linux-gnu",
+                false
+            ),
+            Some(suffixed)
         );
 
         let _ = fs::remove_dir_all(&tmp);

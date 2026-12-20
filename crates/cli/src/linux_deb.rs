@@ -100,7 +100,7 @@ pub fn sanitize_deb_version(raw: Option<&str>) -> String {
     }
 }
 
-fn single_line(raw: &str) -> String {
+pub(crate) fn single_line(raw: &str) -> String {
     raw.replace(['\r', '\n'], " ").trim().to_string()
 }
 
@@ -118,7 +118,7 @@ fn infer_deb_section(categories: Option<&str>) -> &'static str {
     }
 }
 
-fn normalize_desktop_categories(raw: Option<&str>) -> String {
+pub(crate) fn normalize_desktop_categories(raw: Option<&str>) -> String {
     let s = raw
         .map(single_line)
         .filter(|s| !s.is_empty())
@@ -126,10 +126,11 @@ fn normalize_desktop_categories(raw: Option<&str>) -> String {
     if s.ends_with(';') { s } else { format!("{s};") }
 }
 
-/// Render a FreeDesktop `.desktop` entry file.
-pub fn render_desktop_entry(
+/// Render a FreeDesktop `.desktop` entry file with an explicit `Exec=` command.
+pub(crate) fn render_desktop_entry_with_exec(
     display_name: &str,
     pkg_name: &str,
+    exec_cmd: &str,
     windowed: bool,
     categories: Option<&str>,
     comment: Option<&str>,
@@ -143,7 +144,7 @@ pub fn render_desktop_entry(
     if let Some(c) = comment.map(single_line).filter(|s| !s.is_empty()) {
         lines.push(format!("Comment={c}"));
     }
-    lines.push(format!("Exec=/usr/bin/{pkg_name}"));
+    lines.push(format!("Exec={}", single_line(exec_cmd)));
     if has_icon {
         lines.push(format!("Icon={pkg_name}"));
     }
@@ -158,6 +159,52 @@ pub fn render_desktop_entry(
     let mut text = lines.join("\n");
     text.push('\n');
     text
+}
+
+/// Render a FreeDesktop `.desktop` entry file.
+pub fn render_desktop_entry(
+    display_name: &str,
+    pkg_name: &str,
+    windowed: bool,
+    categories: Option<&str>,
+    comment: Option<&str>,
+    has_icon: bool,
+) -> String {
+    render_desktop_entry_with_exec(
+        display_name,
+        pkg_name,
+        &format!("/usr/bin/{pkg_name}"),
+        windowed,
+        categories,
+        comment,
+        has_icon,
+    )
+}
+
+/// Read a `.png` icon file for Linux packaging, warning and skipping non-PNG paths.
+pub(crate) fn read_png_icon(
+    icon_path: Option<&Path>,
+    context_label: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Some(icon_src) = icon_path else {
+        return Ok(None);
+    };
+    let is_png = icon_src
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if is_png && icon_src.is_file() {
+        let bytes = fs::read(icon_src)
+            .with_context(|| format!("failed to read PNG icon {}", icon_src.display()))?;
+        return Ok(Some(bytes));
+    }
+    if !is_png {
+        eprintln!(
+            "[fast-onepack] note: Linux {context_label} icon expects a .png file; skipping {}",
+            icon_src.display()
+        );
+    }
+    Ok(None)
 }
 
 /// Render a Debian `control` metadata file.
@@ -266,7 +313,12 @@ fn append_symlink<W: Write>(builder: &mut tar::Builder<W>, path: &str, target: &
     Ok(())
 }
 
-fn entry_mode(path: &Path, rel: &str, exe_name: &str, exec_paths: &BTreeSet<String>) -> u32 {
+pub(crate) fn entry_mode(
+    path: &Path,
+    rel: &str,
+    exe_name: &str,
+    exec_paths: &BTreeSet<String>,
+) -> u32 {
     if rel == exe_name || exec_paths.contains(rel) {
         return 0o755;
     }
@@ -328,24 +380,7 @@ pub fn write_deb_package(out_dir: &Path, spec: &DebSpec<'_>) -> Result<PathBuf> 
     let emit_desktop =
         spec.windowed || spec.desktop_categories.is_some() || spec.desktop_comment.is_some();
 
-    let mut icon_bytes: Option<Vec<u8>> = None;
-    if let Some(icon_src) = spec.icon_path {
-        let is_png = icon_src
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-        if is_png && icon_src.is_file() {
-            icon_bytes = Some(
-                fs::read(icon_src)
-                    .with_context(|| format!("failed to read PNG icon {}", icon_src.display()))?,
-            );
-        } else if !is_png {
-            eprintln!(
-                "[fast-onepack] note: Linux .deb icon expects a .png file; skipping {}",
-                icon_src.display()
-            );
-        }
-    }
+    let icon_bytes = read_png_icon(spec.icon_path, ".deb")?;
 
     let mut created_dirs = BTreeSet::new();
     let mut total_bytes: u64 = 0;

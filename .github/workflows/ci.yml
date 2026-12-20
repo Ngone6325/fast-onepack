@@ -432,3 +432,113 @@ jobs:
           kill "$PID" 2>/dev/null || true
           wait "$PID" 2>/dev/null || true
           trap - EXIT
+
+  stub-musl-x64:
+    name: Build Linux musl x64 stub (Alpine 3.23)
+    runs-on: ubuntu-latest
+    container: alpine:3.23
+    timeout-minutes: 10
+    steps:
+      - name: Install Alpine build dependencies
+        run: |
+          apk add --no-cache build-base perl linux-headers libgcc libstdc++ libc6-compat ca-certificates git curl bash tar rust cargo
+      - uses: actions/checkout@v4
+      - name: Build dynamic musl stub
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=-crt-static"
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo build --release -p fast-onepack-stub
+          readelf -l target/release/fast-onepack-stub > /tmp/stub-phdrs.txt
+          cat /tmp/stub-phdrs.txt
+          grep -q 'DYNAMIC' /tmp/stub-phdrs.txt
+          grep -q 'ld-musl-x86_64.so.1' /tmp/stub-phdrs.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-stub-musl-x64
+          path: target/release/fast-onepack-stub
+          retention-days: 1
+
+  cross-pack-musl-build:
+    name: Cross-pack build (Windows -> Linux musl x64)
+    runs-on: windows-latest
+    needs: [rust, stub-musl-x64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-cli-windows
+          path: ci-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-stub-musl-x64
+          path: ci-stub-musl
+      - name: Cross-pack FastAPI + orjson for x86_64-unknown-linux-musl
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\ci-bin\fast-onepack.exe build examples/fastapi_demo/app.py `
+            --entry app:app `
+            --target x86_64-unknown-linux-musl `
+            --python 3.12 `
+            --dep fastapi --dep pydantic --dep uvicorn --dep orjson `
+            --tar-gz `
+            --stub-path .\ci-stub-musl\fast-onepack-stub `
+            --name xplat-musl-api `
+            --out-dir dist-xplat-musl `
+            --port 18083
+          if ($LASTEXITCODE -ne 0) { throw "cross-pack musl build failed with $LASTEXITCODE" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xplat-musl-api.tar.gz
+          path: dist-xplat-musl/xplat-musl-api.tar.gz
+          retention-days: 1
+
+  cross-pack-musl-run:
+    name: Cross-pack run (Alpine 3.21)
+    runs-on: ubuntu-latest
+    needs: [cross-pack-musl-build]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: xplat-musl-api.tar.gz
+          path: xplat-musl
+      - name: Extract and verify cross-packed musl binary in Alpine 3.21
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/xplat-musl:/work" -w /work alpine:3.21 sh -euxc '
+            apk add --no-cache curl
+            tar -xzf xplat-musl-api.tar.gz
+            test -x ./xplat-musl-api
+            FAST_ONEPACK_VERIFY=1 ./xplat-musl-api > verify.log
+            cat verify.log
+            grep -q "^\[fast-onepack-verify\] ok:" verify.log
+            ./xplat-musl-api --port 18083 &
+            PID=$!
+            trap "kill $PID 2>/dev/null || true" EXIT
+            READY=0
+            for i in $(seq 1 60); do
+              if curl -sf --max-time 5 http://127.0.0.1:18083/health; then
+                READY=1
+                break
+              fi
+              sleep 0.25
+            done
+            test "$READY" = "1"
+            echo ""
+            curl -sf --max-time 5 http://127.0.0.1:18083/health
+            echo ""
+            curl -sf --max-time 5 -X POST http://127.0.0.1:18083/items \
+              -H "Content-Type: application/json" \
+              -d "{\"name\":\"widget\",\"price\":9.9,\"tags\":[\"musl\",\"fastapi\"]}"
+            echo ""
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            trap - EXIT
+          '
