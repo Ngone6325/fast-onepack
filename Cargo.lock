@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "fast-onepack"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "fast-onepack-analyzer"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "goblin",
  "rayon",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "fast-onepack-archive"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "hex",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "fast-onepack-runtime"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "dirs",
  "fast-onepack-archive",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "fast-onepack-stub"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "dirs",
  "fast-onepack-archive",
