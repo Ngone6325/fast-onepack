@@ -8,7 +8,7 @@ Fast Rust-powered general Python packager for **desktop GUIs (Tkinter, CustomTki
 
 - **Standard (GIL)**: Python **`3.10`–`3.15`** (`3.10` automatically resolves from PBS fallback tag `20261009` since PBS dropped `3.10` after that release, freezing `abc`/`codecs`/`io` alongside `encodings*` for zero-file boot and falling back to `_VirtualResourceReader` where `importlib.resources.readers` is absent).
 - **Free-threaded (no-GIL)**: Python **`3.14t`** and **`3.15t`** (isolated cache dirs and `python3XXt` / `libpython3.XXt` resolution, `--venv` auto-detection via `Py_GIL_DISABLED`, `Py_GIL_DISABLED` `PyModuleDef` ABI layout, and `PyUnstable_Module_SetGIL` keeping `sys._is_gil_enabled() == False`).
-- **Embedding ABI & CI matrix (`v0.4.0+`)**: Initializes `3.14+` (incl. `3.14t`/`3.15t`) via opaque PEP 741 `PyInitConfig` (`PyInitConfig_AddModule`, `Py_InitializeFromInitConfig`) and `3.10`–`3.13` via `PyPreConfig`/`PyConfig` (`Py_PreInitialize`, `Py_InitializeFromConfig`) with zero deprecated global init APIs (`Py_SetProgramName`, `Py_SetPythonHome`, `PySys_SetArgvEx`, `Py_UTF8Mode`, `Py_NoSiteFlag`, `Py_NoUserSiteDirectory`, `Py_UnbufferedStdioFlag`). Tested across a **20-job** CI matrix (`rust`, `smoke` on `3.11`–`3.13`, and `smoke-py-versions` on `3.10`/`3.14`/`3.15`/`3.14t`/`3.15t`) covering Windows, Linux x64, Linux ARM64, and macOS ARM64.
+- **Embedding ABI & CI matrix (`v0.4.0+`)**: Initializes `3.14+` (incl. `3.14t`/`3.15t`) via opaque PEP 741 `PyInitConfig` (`PyInitConfig_AddModule`, `Py_InitializeFromInitConfig`) and `3.10`–`3.13` via `PyPreConfig`/`PyConfig` (`Py_PreInitialize`, `Py_InitializeFromConfig`) with zero deprecated global init APIs (`Py_SetProgramName`, `Py_SetPythonHome`, `PySys_SetArgvEx`, `Py_UTF8Mode`, `Py_NoSiteFlag`, `Py_NoUserSiteDirectory`, `Py_UnbufferedStdioFlag`). Tested across a **22-job** CI matrix (`rust`, `smoke` on `3.11`–`3.13`, `smoke-py-versions` on `3.10`/`3.14`/`3.15`/`3.14t`/`3.15t`, plus `cross-pack-build` & `cross-pack-run` Windows → Linux x64) covering Windows, Linux x64, Linux ARM64, and macOS ARM64.
 
 ## Workspace Layout
 
@@ -44,7 +44,18 @@ fast-onepack build examples/fastapi_demo/app.py --entry app:app --venv .venv --m
 # Run with multiple uvicorn workers (Windows & Linux spawn-safe via native --multiprocessing-fork)
 ./dist/demo-api.exe --host 127.0.0.1 --port 8000 --workers 4 --no-access-log
 
-# 4. Build declaratively from `fast-onepack.toml` (auto-discovered in cwd or entry dir,
+# 4. Cross-compile Windows -> Linux x64 or macOS ARM64 in one command via `uv` (no target venv needed)
+fast-onepack build examples/fastapi_demo/app.py --entry app:app \
+  --target x86_64-unknown-linux-gnu --python 3.12 \
+  --dep fastapi --dep pydantic --dep uvicorn --dep orjson --hidden-import orjson \
+  --tar-gz --name xplat-linux
+
+fast-onepack build examples/fastapi_demo/app.py --entry app:app \
+  --target aarch64-apple-darwin --python 3.12 \
+  --dep fastapi --dep pydantic --dep uvicorn \
+  --macos-bundle --tar-gz --name xplat-mac
+
+# 5. Build declaratively from `fast-onepack.toml` (auto-discovered in cwd or entry dir,
 #    falling back to `[tool.fast-onepack]` in `pyproject.toml`; supports zero positional args)
 cd examples/tkinter_demo && fast-onepack build
 fast-onepack build --config examples/tkinter_demo/fast-onepack.toml --profile dev
@@ -53,11 +64,29 @@ fast-onepack build --config examples/tkinter_demo/fast-onepack.toml --profile de
 fast-onepack inspect dist/demo-api.exe
 ```
 
+## One-Command Cross-Platform Packaging (`uv`)
+
+Pack Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) or macOS (`aarch64-apple-darwin`) binaries directly from Windows (or vice versa) without pre-building a target virtualenv:
+
+- **Wheel staging via `uv`**: Pass `-r/--requirements <PATH>` and/or `--dep <SPEC>` (mutually exclusive with `--venv`). Wheels are staged with `--only-binary :all: --link-mode=copy` and cached under `<cache>/xplat-site/<sha256-24>/site-packages` keyed on target, Python version/ABI, `--manylinux`, `--index-url`, normalized requirements contents, and deps.
+- **Free-threaded (`3.14t`/`3.15t`) wheels**: Because `uv` rejects `--python-version 3.14t`, `fast-onepack` automatically resolves the matching host free-threaded interpreter (checking `--venv` ABI, cached host PBS, `uv python find --no-project`, then auto-fetching host PBS) and passes `--python <compiler_python>` directly.
+- **Automatic stub download & `SHA256SUMS` verification**: When no target stub is provided via `--stub-path`/`--stub` (validated with `goblin` format + arch check) or found beside the CLI, `fast-onepack` downloads the release archive for `--stub-version` (default `v<crate-version>`) from GitHub Releases into `<cache>/stubs/{tag}/{target}/`. `SHA256SUMS` verification is strictly enforced on HTTP `200` and warns-and-proceeds on HTTP `404` (`v0.4.1` predates `SHA256SUMS`; enforcement activates automatically starting with the next release).
+- **POSIX permissions & symlinks on Windows**: Extracting Unix PBS tarballs on non-Unix hosts records `.symlinks.json` / `.modes.json` sidecars (never packed into `FOPK`). Pass `--tar-gz` to emit `<name>.tar.gz` (or `<name>.app.tar.gz`) with `0755`/`0644` modes and symlinks intact; without `--tar-gz`, run `chmod +x` on the target OS.
+- **Target-aware analysis**: Rules declare optional `target_os` (e.g. `pywin32.toml` is `["windows"]`), `.pth` dedup follows `target_os`, extensionless ELF/Mach-O helper binaries are detected by header magic, and `@rpath/` / `@loader_path/` / `@executable_path/` prefixes are normalized in native dependency checks. `--verify` is skipped with a warning when `target != host`.
+
+Verified cross-pack results (Windows 11 x64 host → target, `examples/fastapi_demo/app.py`):
+
+| Target | Command / Mode | Build | Size | Verification |
+|---|---|---:|---:|---|
+| `x86_64-unknown-linux-gnu` | Python `3.12`, `--dep fastapi --dep pydantic --dep uvicorn --dep orjson --tar-gz` | `28.13s` cold / **`1.66s`** cached (`--hidden-import orjson`) | `20.94 MiB` (`20.12 MiB` `.tar.gz`) | ELF `EM_X86_64`, `861` entries, `0` sidecars, `glibc max: GLIBC_2.14`, `0o755` tar mode, `pywin32` absent, `orjson` & `pydantic_core` `.so` executable; **live CI `cross-pack-run` passed** (`50580828970`, **22/22**: `test -x`, `[fast-onepack-verify] ok: asgi app:app`, `/health` OK) |
+| `aarch64-apple-darwin` | Python `3.12`, `--dep fastapi --dep pydantic --dep uvicorn --macos-bundle --tar-gz` | `23.54s` | `15.65 MiB` `.app` (`14.96 MiB` `.app.tar.gz`) | Mach-O `CPU_TYPE_ARM64`, `853` entries, `0` sidecars, `pywin32` absent, `.app.tar.gz` modes `0o755` (`Contents/MacOS/xplat-mac`) / `0o644` (`Info.plist`) |
+
 ## Project Configuration (`fast-onepack.toml` / `pyproject.toml`)
 
 `fast-onepack build` reads declarative TOML settings from `--config <PATH>`, or auto-discovers `fast-onepack.toml` (in the current directory, then the entry file's parent directory) before falling back to `[tool.fast-onepack]` in `pyproject.toml`.
 
-- All `BuildArgs` options are supported (including aliases `site_dir`, `src`, `hidden_import`, `include_package`, `exclude`, `rules`, `copyright`, `extra_bin`); unknown keys are rejected.
+- All `BuildArgs` options are supported (including aliases `site_dir`, `src`, `hidden_import`, `include_package`, `exclude`, `rules`, `copyright`, `extra_bin`, `requirement`, `dep`); unknown keys are rejected.
+- Cross-platform TOML keys: `requirements` (relative to config dir), `dependencies`, `index_url`, `manylinux` (default `"2_28"`), `stub_version` (default `"v<version>"`), and `tar_gz`. `venv` cannot be combined with `requirements` or `dependencies`.
 - Optional `[profiles.<name>]` (or `[tool.fast-onepack.profiles.<name>]`) tables override base values when selected via `--profile <NAME>`.
 - Relative paths in config (`entry_file`, `venv`, `out_dir`, `icon`, `splash`, `extra_bins`, `rule_files`, `runtime_tarball`, `stub_path`, `extra_site_dirs`, `extra_src_dirs`, and `add_data` SRC) resolve relative to the config file's parent directory; CLI paths remain relative to cwd.
 - Explicit CLI flags always override config values without defaults clobbering config settings, and `entry_file` may be omitted on the CLI when set in config.
@@ -94,6 +123,12 @@ fast-onepack inspect dist/demo-api.exe
 - `--verify` (config `verify = true`): Run a post-build self-check executing the built binary with `FAST_ONEPACK_VERIFY=1` against a temporary `FAST_ONEPACK_CACHE_DIR` (30s timeout, splash skipped), requiring both exit code `0` and a stdout line starting with `[fast-onepack-verify] ok:` to confirm entrypoint import and ASGI attribute resolution without starting uvicorn or GUI event loops; skipped on cross-target builds.
 - **Linux `GLIBC` compatibility check**: On Linux targets, `fast-onepack build` automatically scans native `.so` assets' `SHT_GNU_VERNEED` entries for the highest required `GLIBC_X.Y(.Z)` version and warns when it exceeds `GLIBC_2.28` (RHEL 8/CentOS 8/Debian 10 baseline).
 - `--extra-bin PATH`: Copy companion executables beside the output binary.
+- `-r, --requirements PATH` / `--dep SPEC`: Repeatable dependency inputs staged for the target via `uv pip install --only-binary :all:` (mutually exclusive with `--venv`).
+- `--index-url URL`: Custom PyPI index URL forwarded to `uv pip install --index-url`.
+- `--manylinux TAG`: Manylinux tag version for Linux wheel selection (default: `2_28`, e.g. `2_17` or `2_28`).
+- `--stub-path PATH` (alias `--stub`): Custom target stub executable (validated for format and CPU arch via `goblin`).
+- `--stub-version TAG`: GitHub Releases tag used when auto-downloading target stub archives (default: `v<crate-version>`).
+- `--tar-gz`: Emit `<name>.tar.gz` (or `<name>.app.tar.gz`) preserving POSIX `0755`/`0644` permissions and symlinks.
 
 ## Benchmarks (Windows 11 x64)
 

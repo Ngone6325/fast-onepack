@@ -9,7 +9,7 @@
 - **零 Python→C 编译后端**：跳过 `gcc`/`cl.exe`/LTO 慢编译，聚焦极速静态分析、依赖收集与并行打包。
 - **双启动器支持（控制台 + Windows GUI 无黑窗）**：
   - `fast-onepack-stub`（控制台子系统）与 `fast-onepack-stubw.exe`（Windows `windows_subsystem = "windows"`，通过 `--windowed` 启用，无控制台弹窗，分离模式下自动兜底空 `stdout`/`stderr`）；
-  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`）；`3.14+`（含无 GIL）采用不透明 PEP 741 `PyInitConfig` 初始化，`3.10`–`3.13` 采用 `PyPreConfig`/`PyConfig`，完全移除 7 个已弃用全局初始化 API（`Py_SetProgramName`、`Py_SetPythonHome`、`PySys_SetArgvEx`、`Py_UTF8Mode`、`Py_NoSiteFlag`、`Py_NoUserSiteDirectory`、`Py_UnbufferedStdioFlag`），并由 Windows / Linux x64 / Linux ARM64 / macOS ARM64 **20 项** CI 矩阵（含 `smoke-py-versions`）覆盖验证；任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
+  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`）；`3.14+`（含无 GIL）采用不透明 PEP 741 `PyInitConfig` 初始化，`3.10`–`3.13` 采用 `PyPreConfig`/`PyConfig`，完全移除 7 个已弃用全局初始化 API（`Py_SetProgramName`、`Py_SetPythonHome`、`PySys_SetArgvEx`、`Py_UTF8Mode`、`Py_NoSiteFlag`、`Py_NoUserSiteDirectory`、`Py_UnbufferedStdioFlag`），并由 Windows / Linux x64 / Linux ARM64 / macOS ARM64 **22 项** CI 矩阵（含 `smoke-py-versions` 与 `cross-pack-build`/`cross-pack-run` Windows → Linux x64 交叉打包运行验证）覆盖；任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
 - **零 `python3XX.zip`、零 `sitecustomize`、业务与标准库零 `.py`/`.pyc` 落盘**：
   - 所有标准库、依赖及业务 `.pyc` 字节码统一以 **`zstd`** 压缩保存在 `FOPK` 归档内，且 `FOPK` 清单 JSON 本身采用 `zstd` 压缩（`FOPK\x01\x01\x00\x00`，向后兼容旧版未压缩 `FOPK\x01\x00\x00\x00`，实测清单体积缩小 **86.2%–89.7%**）；
   - 启动前从 `FOPK` 解压 `encodings*` 注入 `PyImport_FrozenModules` 完成解释器冷启，并通过 `PyInitConfig_AddModule`（`3.14+`）/ `PyImport_AppendInittab`（`3.10`–`3.13`）注册纯 Rust 内置模块 `_fast_onepack` 在内存中直接解压加载（支持 PEP 420 命名空间包与混合 `.pyd`/`.so` 包）。启动路径不再预导入 `json` 或往返序列化完整清单（通过 `_fast_onepack.entry_info()` 直接读取入口元数据），复用单个 `zstd` `Decompressor`，并在 Windows 上基于清单 `.dll` 条目直接注册 `add_dll_directory`（替代每次热启 `os.walk(site/)`）。
@@ -19,7 +19,7 @@
   - 检测到 `PySide6` / `PyQt6` 时自动收集完整包与插件，并在启动时自动配置 `QT_PLUGIN_PATH`、`QML2_IMPORT_PATH` 与 Windows DLL 搜索路径。
 - **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；使用通用 `.pth` 解析器扫描 `site-packages`（跳过空行、`#` 注释、可执行 `import` 行、绝对路径与 `..` 越界并去重）；内置 30 条 TOML 规则（`tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`pillow`、`requests`、`certifi`、`numpy`、`pandas`、`scipy`、`matplotlib`、`opencv`/`cv2`、`boto3`、`flask`、`django`、`sqlalchemy`、`psycopg`、`asyncpg`、`greenlet`、`tzdata`、`cryptography`、`pywin32`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld`）；支持 `include_libs_dirs` 自动收集 `numpy.libs/`、`pandas.libs/`、`scipy.libs/`、`pillow.libs/`、`cryptography.libs/`、`opencv_*python*.libs/`、`psycopg_binary.libs/` 等同级原生库目录（大小写不敏感匹配）；支持 `include_source_assets` 按需将加载器直读的 `.py` 配置保留在磁盘（如 `cv2/config.py`、`cv2/config-*.py`），并配合 `FastOnepackFinder.find_spec` 的 `sys.OpenCV_LOADER` 保护支持 `cv2` 原生扩展重入加载；默认启用内存虚拟数据（`virtual_data = true`），将 `*.dist-info/` 与 `tzdata/` 打包进 `FOPK`（`virtual_data` 条目）并通过 `_fast_onepack.read_data` 内存直读（`importlib.metadata` / `importlib.resources.files()` / `zoneinfo` 在 `--onefile` 与 `--onedir` 下均零落盘；例如 `nuitka-fastapi-bench` 的 `onedir` 文件数由 `930` 降至 **`75`**，`onefile` `site-cache` 仅提取 **`45`** 个文件）；原生库、`certifi/cacert.pem` 与 `--add-data` 保持落盘并通过 `FileReader` / 混合回退正常解析。
 - **紧凑 `--mode onedir` 目录布局**：输出 `<app>.exe`（及 `--extra-bin`）与 `_internal/{runtime,site,app.fopk}`（macOS `.app` 位于 `Contents/MacOS/_internal/`）；当不存在 `_internal/app.fopk` 时，启动器仍向后兼容旧版平铺 `exe_dir/{runtime,site,app.fopk}` 布局。
-- **声明式项目配置文件（`fast-onepack.toml` / `pyproject.toml`）**：支持 `--config <PATH>` 与 `--profile <NAME>`，省略 `--config` 时按顺序自动发现 `cwd/fast-onepack.toml` → `entry_dir/fast-onepack.toml` → `cwd/pyproject.toml`（仅含 `[tool.fast-onepack]`）→ `entry_dir/pyproject.toml`；支持所有 `BuildArgs` 字段（含 `site_dir`/`src`/`hidden_import`/`include_package`/`exclude`/`rules`/`copyright`/`extra_bin` 别名）并拒绝未知键；配置内相对路径（含 `add_data` 的 SRC）按配置文件目录解析；CLI 参数始终优先且默认参数不会覆盖配置，配置已指定 `entry_file` 时可零位置参数直接执行 `fast-onepack build`。示例见 [examples/tkinter_demo/fast-onepack.toml](examples/tkinter_demo/fast-onepack.toml)。
+- **声明式项目配置文件（`fast-onepack.toml` / `pyproject.toml`）**：支持 `--config <PATH>` 与 `--profile <NAME>`，省略 `--config` 时按顺序自动发现 `cwd/fast-onepack.toml` → `entry_dir/fast-onepack.toml` → `cwd/pyproject.toml`（仅含 `[tool.fast-onepack]`）→ `entry_dir/pyproject.toml`；支持所有 `BuildArgs` 字段（含 `site_dir`/`src`/`hidden_import`/`include_package`/`exclude`/`rules`/`copyright`/`extra_bin`/`requirement`/`dep` 别名）并拒绝未知键；跨平台 TOML 键包括 `requirements`（相对配置文件目录解析）、`dependencies`、`index_url`、`manylinux`（默认 `"2_28"`）、`stub_version`（默认 `"v<version>"`）与 `tar_gz`，且 `venv` 与 `requirements`/`dependencies` 互斥；配置内相对路径（含 `add_data` 的 SRC）按配置文件目录解析；CLI 参数始终优先且默认参数不会覆盖配置，配置已指定 `entry_file` 时可零位置参数直接执行 `fast-onepack build`。示例见 [examples/tkinter_demo/fast-onepack.toml](examples/tkinter_demo/fast-onepack.toml)。
 
 - **常用新增参数**：
   - `--config <PATH>` / `--profile <NAME>`：指定配置文件并应用 `[profiles.<name>]` 覆盖配置；
@@ -35,7 +35,26 @@
   - `--verify`（配置 `verify = true`）：构建后在临时 `FAST_ONEPACK_CACHE_DIR` 下以 `FAST_ONEPACK_VERIFY=1` 执行自检（30s 超时、跳过闪屏），强制要求退出码为 `0` 且 stdout 含以 `[fast-onepack-verify] ok:` 开头的行，以验证入口模块导入及 ASGI 属性路径存在且不启动 uvicorn 或 GUI 事件循环（跨平台目标自动跳过）；
   - **Linux `GLIBC` 兼容性检查**：Linux 目标构建时自动扫描原生 `.so` 的 `SHT_GNU_VERNEED` 最高 `GLIBC_X.Y(.Z)` 依赖版本，高于 `GLIBC_2.28`（RHEL 8/CentOS 8/Debian 10 基线）时输出告警；
   - `--small`：以最小体积为目标打包（未显式传入 `--zstd-level` 时默认使用 zstd level `19`，显式传入时以 `--zstd-level` 为准；复用线程局部压缩器，`nuitka-fastapi-bench` `--small` 构建峰值自身工作集 **`158.32 MiB`**）；
+  - `-r, --requirements <PATH>` / `--dep <SPEC>`：可重复传入依赖文件或包名，由 `uv pip install --only-binary :all: --link-mode=copy` 拉取目标平台 wheel 并缓存于 `<cache>/xplat-site/<sha256-24>/site-packages`（与 `--venv` 互斥）；
+  - `--index-url <URL>` / `--manylinux <TAG>`：透传自定义 PyPI 源与 Linux manylinux 标签（默认 `2_28`）；
+  - `--stub-path <PATH>`（别名 `--stub`）/ `--stub-version <TAG>`：自定义目标启动器（经 `goblin` 校验格式与架构），或指定从 GitHub Releases 自动拉取并缓存至 `<cache>/stubs/{tag}/{target}/` 的发布标签（默认 `v<crate-version>`）；`SHA256SUMS` 在 HTTP `200` 时强制校验、HTTP `404` 时告警放行（`v0.4.1` 早于 `SHA256SUMS`，下一版本起自动启用强校验）；
+  - `--tar-gz`：输出保留 POSIX `0755`/`0644` 权限与符号链接的 `<name>.tar.gz`（或 `<name>.app.tar.gz`）；在 Windows 上未加 `--tar-gz` 构建 Unix 目标时会提示在目标系统执行 `chmod +x`；
   - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 默认结合 `exclude_asset_prefixes` 与 `goblin` 动态库依赖闭包做**按需模块裁剪**（`PySide6` 纯 `QtWidgets` 单文件由 `85.13 MiB` 压至 `31.61 MiB`，叠加导入闭包与 `--small` 后进一步压至 `26.44 MiB` / `22.13 MiB`）；可通过 `--keep-all-qt`、`--keep-translations`、`--keep-opengl-sw` 按需保留。
+
+## 一条命令 `uv` 跨平台打包
+
+无需预先准备目标平台 virtualenv，即可在 Windows 上直接打包 Linux（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）或 macOS（`aarch64-apple-darwin`）产物（反之亦然）：
+
+- **无 GIL（`3.14t`/`3.15t`）wheel 注意**：`uv` 不接受 `--python-version 3.14t`，`fast-onepack` 会自动解析匹配 ABI 的宿主无 GIL 解释器（依次检查 `--venv`、本地缓存宿主 PBS、`uv python find --no-project`、自动拉取宿主 PBS）并直接传入 `--python <compiler_python>`。
+- **Unix 符号链接与权限侧车**：在非 Unix 宿主解压 Unix PBS 时记录 `.symlinks.json` / `.modes.json` 侧车（不会打入 `FOPK`），配合 `--tar-gz` 完整保留权限与符号链接。
+- **按目标 OS 过滤分析**：规则支持 `target_os`（如 `rules/pywin32.toml` 设为 `["windows"]`），`.pth` 去重遵循目标平台大小写规则，无扩展名 ELF/Mach-O 辅助程序通过文件头识别，原生依赖检查会剥离 `@rpath/` / `@loader_path/` / `@executable_path/` 前缀；跨目标构建时自动跳过 `--verify` 并给出告警。
+
+实测（Windows 11 x64 宿主，`examples/fastapi_demo/app.py`）：
+
+| 目标平台 | 参数 / 模式 | 构建耗时 | 体积 | 校验结果 |
+|---|---|---:|---:|---|
+| `x86_64-unknown-linux-gnu` | Python `3.12`，`--dep fastapi --dep pydantic --dep uvicorn --dep orjson --tar-gz` | 冷构建 `28.13s` / 缓存 **`1.66s`**（`--hidden-import orjson`） | `20.94 MiB`（`.tar.gz` `20.12 MiB`） | ELF `EM_X86_64`、`861` 条目、`0` 侧车、`glibc max: GLIBC_2.14`、tar 模式 `0o755`、不含 `pywin32`、`orjson`/`pydantic_core` `.so` 均带执行位；**CI `cross-pack-run` 实机通过**（`50580828970`，**22/22**：`test -x`、`[fast-onepack-verify] ok: asgi app:app`、`/health` 返回正常） |
+| `aarch64-apple-darwin` | Python `3.12`，`--dep fastapi --dep pydantic --dep uvicorn --macos-bundle --tar-gz` | `23.54s` | `15.65 MiB` `.app`（`.app.tar.gz` `14.96 MiB`） | Mach-O `CPU_TYPE_ARM64`、`853` 条目、`0` 侧车、不含 `pywin32`、`.app.tar.gz` 模式 `0o755`（`Contents/MacOS/xplat-mac`）/ `0o644`（`Info.plist`） |
 
 ## 常用命令
 
@@ -56,14 +75,25 @@ cargo build --workspace --release
 .\target\release\fast-onepack.exe build examples/fastapi_demo/app.py `
   --entry app:app --venv .venv --mode onefile --name demo-api
 
-# 5. 使用配置文件零参数构建或切换 profile
+# 5. 一条命令跨平台打包（无需目标 venv，自动拉取 wheel 与 stub）
+.\target\release\fast-onepack.exe build examples/fastapi_demo/app.py `
+  --entry app:app --target x86_64-unknown-linux-gnu --python 3.12 `
+  --dep fastapi --dep pydantic --dep uvicorn --dep orjson --hidden-import orjson `
+  --tar-gz --name xplat-linux
+
+.\target\release\fast-onepack.exe build examples/fastapi_demo/app.py `
+  --entry app:app --target aarch64-apple-darwin --python 3.12 `
+  --dep fastapi --dep pydantic --dep uvicorn `
+  --macos-bundle --tar-gz --name xplat-mac
+
+# 6. 使用配置文件零参数构建或切换 profile
 Push-Location examples/tkinter_demo; ..\..\target\release\fast-onepack.exe build; Pop-Location
 .\target\release\fast-onepack.exe build --config examples/tkinter_demo/fast-onepack.toml --profile dev
 
-# 6. 查看归档结构与压缩率
+# 7. 查看归档结构与压缩率
 .\target\release\fast-onepack.exe inspect dist\demo-api.exe
 
-# 7. 运行时与缓存管理
+# 8. 运行时与缓存管理
 .\target\release\fast-onepack.exe runtime fetch --python 3.12
 .\target\release\fast-onepack.exe runtime list
 .\target\release\fast-onepack.exe cache info
