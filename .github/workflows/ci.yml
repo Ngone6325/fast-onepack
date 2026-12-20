@@ -513,7 +513,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD/xplat-musl:/work" -w /work alpine:3.21 sh -euxc '
-            apk add --no-cache curl
+            apk add --no-cache curl libgcc
             tar -xzf xplat-musl-api.tar.gz
             test -x ./xplat-musl-api
             FAST_ONEPACK_VERIFY=1 ./xplat-musl-api > verify.log
