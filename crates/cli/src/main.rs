@@ -10,16 +10,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use fast_onepack_analyzer::{
     AnalyzeRequest, PythonModuleFile, QtTrimOptions, analyze_project, compute_stdlib_closure,
     native::{list_vcredist_deps, max_glibc_version},
+    target_os_from_triple,
 };
 use fast_onepack_archive::{
     ArchiveReader, Codec, EntryKind, EntrypointKind, InputEntry, InputSource, Manifest, PackMode,
     write_archive,
 };
 use fast_onepack_runtime::{
-    FetchOptions, RuntimeTrimOptions, cached_runtime_stats, collect_runtime_entries_embedded,
-    collect_stdlib_bytecode_entries, copy_runtime_embedded, default_cache_root, ensure_runtime,
-    host_target, list_cached_runtimes,
+    FetchOptions, ResolvedRuntime, RuntimeTrimOptions, cached_runtime_stats,
+    collect_runtime_entries_embedded, collect_stdlib_bytecode_entries, copy_runtime_embedded,
+    default_cache_root, ensure_runtime, ensure_stub, find_cached_runtime, host_target,
+    is_supported_target, is_windows_target, list_cached_runtimes, read_runtime_modes,
+    read_runtime_symlinks, runtime_cache_dir, split_python_version_abi, stub_binary_name,
 };
+use flate2::{Compression, write::GzEncoder};
+use sha2::{Digest, Sha256};
 
 mod config;
 mod macos_bundle;
@@ -121,6 +126,18 @@ struct BuildArgs {
     /// Path to virtual environment (or `site-packages`) providing dependencies.
     #[arg(long)]
     venv: Option<PathBuf>,
+    /// Requirements file (`requirements.txt` or `pyproject.toml`) installed via `uv` (repeatable).
+    #[arg(short = 'r', long = "requirements")]
+    requirements: Vec<PathBuf>,
+    /// Inline package requirement spec installed via `uv` (repeatable, e.g. `--dep fastapi`).
+    #[arg(long = "dep")]
+    dependencies: Vec<String>,
+    /// Custom PyPI index URL passed to `uv pip install --index-url`.
+    #[arg(long = "index-url")]
+    index_url: Option<String>,
+    /// Manylinux tag version for Linux wheel selection [default: 2_28].
+    #[arg(long = "manylinux")]
+    manylinux: Option<String>,
     /// Additional site-packages directory (repeatable).
     #[arg(long = "site-dir")]
     extra_site_dirs: Vec<PathBuf>,
@@ -151,9 +168,15 @@ struct BuildArgs {
     /// Skip SHA-256 checksum verification when downloading runtime.
     #[arg(long)]
     skip_checksum: bool,
-    /// Custom path to `fast-onepack-stub` executable (auto-discovered beside CLI by default).
-    #[arg(long)]
+    /// Custom path to `fast-onepack-stub` executable (auto-discovered beside CLI or downloaded by default).
+    #[arg(long, visible_alias = "stub")]
     stub_path: Option<PathBuf>,
+    /// Release tag used when downloading stub archives from GitHub Releases [default: v<version>].
+    #[arg(long = "stub-version")]
+    stub_version: Option<String>,
+    /// Package output into `<out>.tar.gz` preserving POSIX `0755` permissions and symlinks.
+    #[arg(long = "tar-gz")]
+    tar_gz: bool,
     /// Extra hidden import module names (repeatable).
     #[arg(long = "hidden-import")]
     hidden_imports: Vec<String>,
@@ -398,6 +421,9 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         Some(t) => t.clone(),
         None => host_target()?.to_string(),
     };
+    if !is_supported_target(&target) {
+        bail!("unsupported target triple: {target}");
+    }
     let host = host_target()?.to_string();
 
     let default_stem = entry_file
@@ -467,12 +493,36 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
     let runtime = ensure_runtime(&FetchOptions {
         python_version: requested_py,
         target: target.clone(),
-        release_tag: args.pbs_tag,
+        release_tag: args.pbs_tag.clone(),
         local_tarball: args.runtime_tarball,
         skip_checksum: args.skip_checksum,
     })
     .context("failed to prepare python-build-standalone runtime")?;
     let d_rt = t_rt.elapsed();
+
+    // Resolve host compiler Python early so free-threaded `uv` wheel staging can reuse it.
+    let compiler_python = resolve_compiler_python(
+        &target,
+        &host,
+        &runtime,
+        args.venv.as_deref(),
+        args.skip_checksum,
+    )?;
+
+    // 1b. Optionally stage target-platform wheels via `uv`.
+    let mut extra_site_dirs = args.extra_site_dirs;
+    if !args.requirements.is_empty() || !args.dependencies.is_empty() {
+        let staged_site = stage_uv_wheels(
+            &target,
+            &runtime,
+            &compiler_python,
+            &args.manylinux,
+            args.index_url.as_deref(),
+            &args.requirements,
+            &args.dependencies,
+        )?;
+        extra_site_dirs.push(staged_site);
+    }
 
     // 2. Analyze Python imports, rules, native binaries, and dist-info metadata in parallel.
     let t_an = Instant::now();
@@ -481,7 +531,7 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         entry_file: entry_file.clone(),
         entry_module,
         venv_dir: args.venv.clone(),
-        extra_site_dirs: args.extra_site_dirs,
+        extra_site_dirs,
         extra_src_dirs: args.extra_src_dirs,
         extra_ignore_dirs,
         hidden_imports: args.hidden_imports,
@@ -493,6 +543,7 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             keep_translations: args.keep_translations,
             keep_opengl_sw: args.keep_opengl_sw,
         },
+        target_os: Some(target_os_from_triple(&target).to_string()),
     })
     .context("dependency analysis failed")?;
     let stdlib_closure = if args.keep_all_stdlib {
@@ -503,27 +554,19 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
     };
     let d_an = t_an.elapsed();
 
-    // 3. Batch-compile all discovered `.py` modules to `.pyc` using a matching-version Python.
+    // 3. Batch-compile all discovered `.py` modules to `.pyc` using the matching-version Python.
     let t_cc = Instant::now();
-    let compiler_python = if target == host {
-        runtime.python_exe()
-    } else if let Some(venv_py) = args.venv.as_deref().and_then(find_venv_python_exe) {
-        eprintln!(
-            "[fast-onepack] cross-target build ({target} on {host}): compiling bytecode with venv python {}",
-            venv_py.display()
-        );
-        venv_py
-    } else {
-        bail!(
-            "cross-target build ({target} on {host}) requires --venv pointing to a Python {} interpreter for bytecode compilation",
-            runtime.major_minor()
-        );
-    };
     let compiled_pyc = compile_modules_batch(&compiler_python, &analysis.modules)?;
     let d_cc = t_cc.elapsed();
 
     // 4. Locate stub executable (console or Windows GUI subsystem).
-    let base_stub_path = locate_stub(args.stub_path.as_deref(), &target, windowed)?;
+    let base_stub_path = locate_stub(
+        args.stub_path.as_deref(),
+        &target,
+        &host,
+        windowed,
+        &args.stub_version,
+    )?;
     let mut patched_stub_tmp: Option<PathBuf> = None;
     let stub_path = if is_windows && (args.icon.is_some() || !version_info.is_empty()) {
         if let Some(icon) = args.icon.as_deref()
@@ -842,6 +885,7 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
     }
     let d_pack = t_pack.elapsed();
 
+    let mut copied_extra_bins = Vec::new();
     // Copy optional companion executables (e.g. `fast-logd.exe`) beside the final binary.
     if !args.extra_bins.is_empty() {
         let bin_parent = if make_macos_bundle {
@@ -866,8 +910,88 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             })?;
             #[cfg(unix)]
             fast_onepack_archive::set_executable_bit(&dst)?;
+            copied_extra_bins.push(dst);
         }
     }
+
+    let tar_gz_output = if args.tar_gz {
+        let (tar_path, tar_root_name) = if make_macos_bundle {
+            (
+                args.out_dir.join(format!("{app_name}.app.tar.gz")),
+                format!("{app_name}.app"),
+            )
+        } else {
+            (
+                args.out_dir.join(format!("{app_name}.tar.gz")),
+                exe_name.clone(),
+            )
+        };
+        let mut exec_paths = BTreeSet::new();
+        let mut symlinks = BTreeMap::new();
+        let bin_rel_prefix = if make_macos_bundle {
+            format!("{tar_root_name}/Contents/MacOS")
+        } else {
+            tar_root_name.clone()
+        };
+        if pack_mode == PackMode::Onefile && !make_macos_bundle {
+            exec_paths.insert(tar_root_name.clone());
+        } else {
+            exec_paths.insert(format!("{bin_rel_prefix}/{exe_name}"));
+        }
+        for bin_dst in &copied_extra_bins {
+            if let Some(fname) = bin_dst.file_name().and_then(|n| n.to_str()) {
+                let rel = if pack_mode == PackMode::Onefile && !make_macos_bundle {
+                    fname.to_string()
+                } else {
+                    format!("{bin_rel_prefix}/{fname}")
+                };
+                exec_paths.insert(rel);
+            }
+        }
+        if pack_mode == PackMode::Onedir {
+            let internal_rel = if make_macos_bundle {
+                format!("{tar_root_name}/Contents/MacOS/_internal")
+            } else {
+                format!("{tar_root_name}/_internal")
+            };
+            for asset in &analysis.assets {
+                if asset.executable {
+                    exec_paths.insert(format!("{internal_rel}/site/{}", asset.rel_path));
+                }
+            }
+            if let Some(modes) = read_runtime_modes(&runtime) {
+                for rel in modes {
+                    exec_paths.insert(format!("{internal_rel}/runtime/{rel}"));
+                }
+            }
+            for (rel, link_target) in read_runtime_symlinks(&runtime) {
+                symlinks.insert(format!("{internal_rel}/runtime/{rel}"), link_target);
+            }
+        }
+        let extra_onefile_bins: Vec<(String, PathBuf)> =
+            if pack_mode == PackMode::Onefile && !make_macos_bundle {
+                copied_extra_bins
+                    .iter()
+                    .filter_map(|p| {
+                        let name = p.file_name()?.to_str()?.to_string();
+                        Some((name, p.clone()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        write_output_tar_gz(
+            &tar_path,
+            &tar_root_name,
+            &final_output,
+            &extra_onefile_bins,
+            &exec_paths,
+            &symlinks,
+        )?;
+        Some(tar_path)
+    } else {
+        None
+    };
 
     let d_total = t_total.elapsed();
 
@@ -881,6 +1005,14 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         final_output.display(),
         output_bytes as f64 / (1024.0 * 1024.0)
     );
+    if let Some(tar_path) = &tar_gz_output {
+        let tar_bytes = path_size_bytes(tar_path);
+        println!(
+            "  tar.gz          : {} ({:.2} MiB)",
+            tar_path.display(),
+            tar_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
     println!("  mode / target   : {:?} / {target}", pack_mode);
     println!(
         "  python runtime  : {} (tag={})",
@@ -980,10 +1112,16 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         );
     }
 
+    if !is_windows && cfg!(windows) && !args.tar_gz {
+        eprintln!(
+            "[fast-onepack] note: NTFS does not store POSIX executable bits; run `chmod +x` on the target OS (or pass --tar-gz to emit a tarball with 0755 permissions)"
+        );
+    }
+
     if args.verify {
         if target != host {
             eprintln!(
-                "[fast-onepack] note: skipping --verify for cross-target build ({target} on {host})"
+                "[fast-onepack] warning: cannot execute {target} binary on {host}; skipping --verify"
             );
         } else {
             let verify_exe = match (make_macos_bundle, pack_mode) {
@@ -1519,37 +1657,501 @@ fn collect_add_data_entries(specs: &[String]) -> Result<Vec<AddDataItem>> {
         .collect())
 }
 
-fn locate_stub(explicit: Option<&Path>, target: &str, windowed: bool) -> Result<PathBuf> {
+fn resolve_compiler_python(
+    target: &str,
+    host: &str,
+    runtime: &ResolvedRuntime,
+    venv_dir: Option<&Path>,
+    skip_checksum: bool,
+) -> Result<PathBuf> {
+    if target == host {
+        return Ok(runtime.python_exe());
+    }
+    let wanted = runtime.major_minor();
+
+    // 1. Explicit `--venv` python (verify exact major.minor + free-threaded ABI matches target runtime).
+    if let Some(venv_py) = venv_dir.and_then(find_venv_python_exe) {
+        let found = probe_python_major_minor(&venv_py).with_context(|| {
+            format!(
+                "failed to probe Python version of --venv interpreter {}",
+                venv_py.display()
+            )
+        })?;
+        if found != wanted {
+            bail!(
+                "--venv interpreter {} is Python {found}, but target runtime requires Python {wanted}",
+                venv_py.display()
+            );
+        }
+        eprintln!(
+            "[fast-onepack] cross-target build ({target} on {host}): compiling bytecode with venv python {}",
+            venv_py.display()
+        );
+        return Ok(venv_py);
+    }
+
+    // 2. Cached host python-build-standalone runtime matching `major.minor(+t)`.
+    let host_cache = runtime_cache_dir().join(host);
+    if let Some(cached) = find_cached_runtime(&host_cache, &wanted, None, host) {
+        let py = cached.python_exe();
+        eprintln!(
+            "[fast-onepack] cross-target build ({target} on {host}): compiling bytecode with cached host runtime {}",
+            py.display()
+        );
+        return Ok(py);
+    }
+
+    // 3. Host interpreter discovered via `uv python find --no-project <wanted>` (verify ABI).
+    if let Ok(out) = Command::new("uv")
+        .args(["python", "find", "--no-project", &wanted])
+        .output()
+        && out.status.success()
+    {
+        let cand_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !cand_str.is_empty() {
+            let cand = PathBuf::from(cand_str);
+            if cand.is_file() && probe_python_major_minor(&cand).as_deref() == Some(wanted.as_str())
+            {
+                eprintln!(
+                    "[fast-onepack] cross-target build ({target} on {host}): compiling bytecode with host python {}",
+                    cand.display()
+                );
+                return Ok(cand);
+            }
+        }
+    }
+
+    // 4. Auto-fetch host python-build-standalone runtime matching `wanted`.
+    eprintln!(
+        "[fast-onepack] cross-target build ({target} on {host}): fetching host Python {wanted} runtime for bytecode compilation"
+    );
+    let host_rt = ensure_runtime(&FetchOptions {
+        python_version: wanted,
+        target: host.to_string(),
+        release_tag: None,
+        local_tarball: None,
+        skip_checksum,
+    })
+    .context(
+        "failed to auto-fetch host python-build-standalone runtime for bytecode compilation",
+    )?;
+    Ok(host_rt.python_exe())
+}
+
+fn uv_python_platform(target: &str, manylinux: &str) -> Result<String> {
+    let ml = manylinux.trim().trim_start_matches("manylinux_");
+    match target {
+        "x86_64-unknown-linux-gnu" => {
+            if ml.is_empty() || !ml.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+                bail!("invalid --manylinux value '{manylinux}' (expected e.g. 2_17 or 2_28)");
+            }
+            Ok(format!("x86_64-manylinux_{ml}"))
+        }
+        "aarch64-unknown-linux-gnu" => {
+            if ml.is_empty() || !ml.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+                bail!("invalid --manylinux value '{manylinux}' (expected e.g. 2_17 or 2_28)");
+            }
+            Ok(format!("aarch64-manylinux_{ml}"))
+        }
+        "aarch64-apple-darwin" => Ok("aarch64-apple-darwin".to_string()),
+        "x86_64-apple-darwin" => Ok("x86_64-apple-darwin".to_string()),
+        "x86_64-pc-windows-msvc" => Ok("x86_64-pc-windows-msvc".to_string()),
+        _ => bail!("unsupported target triple for uv wheel staging: {target}"),
+    }
+}
+
+fn compute_uv_cache_key(
+    target: &str,
+    py_major_minor: &str,
+    manylinux: &str,
+    index_url: Option<&str>,
+    req_contents: &[(String, String)],
+    deps: &[String],
+) -> String {
+    let mut hasher = Sha256::new();
+    let feed = |h: &mut Sha256, label: &str, val: &str| {
+        h.update(label.as_bytes());
+        h.update([0]);
+        h.update((val.len() as u64).to_le_bytes());
+        h.update(val.as_bytes());
+        h.update([0xff]);
+    };
+    feed(&mut hasher, "target", target);
+    feed(&mut hasher, "python", py_major_minor);
+    feed(&mut hasher, "manylinux", manylinux.trim());
+    feed(&mut hasher, "index_url", index_url.unwrap_or(""));
+
+    let mut reqs_sorted: Vec<(&str, &str)> = req_contents
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    reqs_sorted.sort();
+    for (name, body) in reqs_sorted {
+        feed(&mut hasher, "req_name", name);
+        feed(&mut hasher, "req_body", body);
+    }
+
+    let mut deps_sorted: Vec<&str> = deps.iter().map(|s| s.trim()).collect();
+    deps_sorted.sort();
+    for dep in deps_sorted {
+        feed(&mut hasher, "dep", dep);
+    }
+    let hex_full = hex::encode(hasher.finalize());
+    hex_full[..24].to_string()
+}
+
+fn stage_uv_wheels(
+    target: &str,
+    runtime: &ResolvedRuntime,
+    compiler_python: &Path,
+    manylinux: &str,
+    index_url: Option<&str>,
+    requirements: &[PathBuf],
+    dependencies: &[String],
+) -> Result<PathBuf> {
+    let platform_tag = uv_python_platform(target, manylinux)?;
+    let py_major_minor = runtime.major_minor();
+    let is_ft = split_python_version_abi(&py_major_minor).1 == "t";
+
+    let mut req_contents = Vec::with_capacity(requirements.len());
+    for req_path in requirements {
+        if !req_path.is_file() {
+            bail!("requirements file not found: {}", req_path.display());
+        }
+        let raw = fs::read_to_string(req_path)
+            .with_context(|| format!("failed to read requirements file {}", req_path.display()))?;
+        let normalized = raw.replace("\r\n", "\n");
+        let name = req_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("requirements.txt")
+            .to_string();
+        req_contents.push((name, normalized));
+    }
+
+    let cache_key = compute_uv_cache_key(
+        target,
+        &py_major_minor,
+        manylinux,
+        index_url,
+        &req_contents,
+        dependencies,
+    );
+    let stage_root = default_cache_root().join("xplat-site").join(&cache_key);
+    let site_dir = stage_root.join("site-packages");
+    let stamp_file = stage_root.join(".stamp");
+    if stamp_file.is_file() && site_dir.is_dir() {
+        eprintln!(
+            "[fast-onepack] reusing cached uv wheels ({platform_tag}, py{py_major_minor}): {}",
+            site_dir.display()
+        );
+        return Ok(site_dir);
+    }
+
+    if stage_root.exists() {
+        let _ = fs::remove_dir_all(&stage_root);
+    }
+    fs::create_dir_all(&site_dir)
+        .with_context(|| format!("failed to create uv staging dir {}", site_dir.display()))?;
+
+    let mut cmd = Command::new("uv");
+    cmd.args(["pip", "install", "--target"])
+        .arg(&site_dir)
+        .args(["--python-platform", &platform_tag]);
+    if is_ft {
+        // `uv` rejects `--python-version 3.14t`; pass the matching free-threaded interpreter directly.
+        cmd.arg("--python").arg(compiler_python);
+    } else {
+        cmd.args(["--python-version", &py_major_minor]);
+    }
+    cmd.args(["--only-binary", ":all:", "--link-mode=copy"]);
+    if let Some(url) = index_url.filter(|s| !s.trim().is_empty()) {
+        cmd.args(["--index-url", url.trim()]);
+    }
+    for req_path in requirements {
+        cmd.arg("-r").arg(req_path);
+    }
+    for dep in dependencies {
+        cmd.arg(dep);
+    }
+
+    eprintln!(
+        "[fast-onepack] staging wheels via uv ({platform_tag}, py{py_major_minor}) -> {}",
+        site_dir.display()
+    );
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = fs::remove_dir_all(&stage_root);
+            bail!(
+                "`uv` executable not found in PATH; install uv (https://docs.astral.sh/uv/) or pass an existing --venv"
+            );
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_root);
+            return Err(err).context("failed to run `uv pip install`");
+        }
+    };
+
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&stage_root);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_lower = stderr.to_ascii_lowercase();
+        let hint = if stderr_lower.contains("source distribution")
+            || stderr_lower.contains("no wheels")
+        {
+            "\nhint: cross-platform staging uses --only-binary :all:; sdist-only packages cannot be compiled across platforms."
+        } else if is_ft && stderr_lower.contains("free-threaded") {
+            "\nhint: one or more dependencies do not publish free-threaded wheels for this Python version/platform."
+        } else {
+            ""
+        };
+        bail!(
+            "uv pip install failed for {platform_tag} (py{py_major_minor}):\n{}{hint}",
+            stderr.trim_end()
+        );
+    }
+
+    fs::write(&stamp_file, b"ok")?;
+    Ok(site_dir)
+}
+
+fn validate_stub_binary(path: &Path, target: &str) -> Result<()> {
+    let bytes =
+        fs::read(path).with_context(|| format!("failed to read stub binary {}", path.display()))?;
+    let obj = goblin::Object::parse(&bytes).with_context(|| {
+        format!(
+            "explicit --stub-path {} is not a recognized PE/ELF/Mach-O executable",
+            path.display()
+        )
+    })?;
+    let matches = match (target, &obj) {
+        ("x86_64-pc-windows-msvc", goblin::Object::PE(pe)) => {
+            pe.header.coff_header.machine == goblin::pe::header::COFF_MACHINE_X86_64
+        }
+        ("x86_64-unknown-linux-gnu", goblin::Object::Elf(elf)) => {
+            elf.header.e_machine == goblin::elf::header::EM_X86_64
+        }
+        ("aarch64-unknown-linux-gnu", goblin::Object::Elf(elf)) => {
+            elf.header.e_machine == goblin::elf::header::EM_AARCH64
+        }
+        ("aarch64-apple-darwin", goblin::Object::Mach(goblin::mach::Mach::Binary(m))) => {
+            m.header.cputype == goblin::mach::cputype::CPU_TYPE_ARM64
+        }
+        ("aarch64-apple-darwin", goblin::Object::Mach(goblin::mach::Mach::Fat(fat))) => fat
+            .iter_arches()
+            .flatten()
+            .any(|a| a.cputype() == goblin::mach::cputype::CPU_TYPE_ARM64),
+        ("x86_64-apple-darwin", goblin::Object::Mach(goblin::mach::Mach::Binary(m))) => {
+            m.header.cputype == goblin::mach::cputype::CPU_TYPE_X86_64
+        }
+        ("x86_64-apple-darwin", goblin::Object::Mach(goblin::mach::Mach::Fat(fat))) => fat
+            .iter_arches()
+            .flatten()
+            .any(|a| a.cputype() == goblin::mach::cputype::CPU_TYPE_X86_64),
+        _ => false,
+    };
+    if !matches {
+        let actual = describe_binary_object(&obj);
+        bail!(
+            "stub binary {} ({actual}) does not match target '{target}'",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn describe_binary_object(obj: &goblin::Object<'_>) -> String {
+    match obj {
+        goblin::Object::PE(pe) => format!("PE machine=0x{:x}", pe.header.coff_header.machine),
+        goblin::Object::Elf(elf) => format!("ELF e_machine={}", elf.header.e_machine),
+        goblin::Object::Mach(goblin::mach::Mach::Binary(m)) => {
+            format!("Mach-O cputype=0x{:x}", m.header.cputype)
+        }
+        goblin::Object::Mach(goblin::mach::Mach::Fat(_)) => "Mach-O universal fat".to_string(),
+        _ => "unknown binary format".to_string(),
+    }
+}
+
+fn find_adjacent_stub(dir: &Path, target: &str, host: &str, windowed: bool) -> Option<PathBuf> {
+    let suffixed = if is_windows_target(target) {
+        if windowed {
+            format!("fast-onepack-stubw-{target}.exe")
+        } else {
+            format!("fast-onepack-stub-{target}.exe")
+        }
+    } else {
+        format!("fast-onepack-stub-{target}")
+    };
+    let candidate = dir.join(suffixed);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if target == host {
+        let plain = dir.join(stub_binary_name(target, windowed));
+        if plain.is_file() {
+            return Some(plain);
+        }
+    }
+    None
+}
+
+fn locate_stub(
+    explicit: Option<&Path>,
+    target: &str,
+    host: &str,
+    windowed: bool,
+    stub_version: &str,
+) -> Result<PathBuf> {
+    // 1. Explicit `--stub-path` / `--stub` (validated against target format & arch).
     if let Some(p) = explicit {
         if !p.is_file() {
             bail!("explicit --stub-path not found: {}", p.display());
         }
+        validate_stub_binary(p, target)?;
         return Ok(p.to_path_buf());
     }
-    let stub_name = if target.contains("windows") {
-        if windowed {
-            "fast-onepack-stubw.exe"
-        } else {
-            "fast-onepack-stub.exe"
-        }
-    } else {
-        "fast-onepack-stub"
-    };
+
+    // 2. Adjacent target-suffixed stub, or plain sibling stub ONLY when `target == host`.
     let current = std::env::current_exe()?;
-    if let Some(dir) = current.parent() {
-        let sibling = dir.join(stub_name);
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
+    if let Some(dir) = current.parent()
+        && let Some(found) = find_adjacent_stub(dir, target, host, windowed)
+    {
+        return Ok(found);
     }
-    bail!(
-        "could not locate {stub_name} next to {}. Build the workspace first (`cargo build --release`) or pass --stub-path.",
-        current.display()
-    );
+
+    // 3. Download/cache target stub from GitHub Releases.
+    match ensure_stub(stub_version, target, windowed) {
+        Ok(p) => Ok(p),
+        Err(err) => bail!(
+            "could not locate stub for {target} (tried adjacent stubs and GitHub release {stub_version}): {err}\n\
+             hint: pass --stub-path <path-to-stub> or --stub-version <release-tag> (e.g. v0.4.1)"
+        ),
+    }
 }
 
-fn detect_venv_python_version(venv_dir: &Path) -> Option<String> {
-    let py = find_venv_python_exe(venv_dir)?;
+fn write_output_tar_gz(
+    tar_gz_path: &Path,
+    root_name: &str,
+    source_path: &Path,
+    extra_onefile_bins: &[(String, PathBuf)],
+    exec_paths: &BTreeSet<String>,
+    symlinks: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(parent) = tar_gz_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::File::create(tar_gz_path)
+        .with_context(|| format!("failed to create {}", tar_gz_path.display()))?;
+    let enc = GzEncoder::new(
+        std::io::BufWriter::with_capacity(1 << 20, file),
+        Compression::default(),
+    );
+    let mut builder = tar::Builder::new(enc);
+
+    if source_path.is_file() {
+        append_tar_file(&mut builder, root_name, source_path, 0o755)?;
+        for (name, p) in extra_onefile_bins {
+            append_tar_file(&mut builder, name, p, 0o755)?;
+        }
+    } else if source_path.is_dir() {
+        let mut emitted = BTreeSet::new();
+        for entry in walkdir::WalkDir::new(source_path).follow_links(false) {
+            let entry = entry?;
+            let path = entry.path();
+            if path == source_path {
+                continue;
+            }
+            let rel_sub = path
+                .strip_prefix(source_path)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let tar_rel = format!("{root_name}/{rel_sub}");
+            let ft = entry.file_type();
+            if ft.is_dir() {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(tar::EntryType::Directory);
+                hdr.set_size(0);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, &tar_rel, std::io::empty())?;
+                continue;
+            }
+            if ft.is_symlink() {
+                let link_target = fs::read_link(path)?.to_string_lossy().replace('\\', "/");
+                append_tar_symlink(&mut builder, &tar_rel, &link_target)?;
+                emitted.insert(tar_rel);
+                continue;
+            }
+            if symlinks.contains_key(&tar_rel) {
+                continue;
+            }
+            let mode = tar_entry_mode(path, &tar_rel, exec_paths);
+            append_tar_file(&mut builder, &tar_rel, path, mode)?;
+            emitted.insert(tar_rel);
+        }
+        for (tar_rel, link_target) in symlinks {
+            if emitted.contains(tar_rel) {
+                continue;
+            }
+            append_tar_symlink(&mut builder, tar_rel, link_target)?;
+        }
+    }
+
+    let enc = builder.into_inner()?;
+    enc.finish()?;
+    Ok(())
+}
+
+fn tar_entry_mode(path: &Path, tar_rel: &str, exec_paths: &BTreeSet<String>) -> u32 {
+    if exec_paths.contains(tar_rel) {
+        return 0o755;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = fs::metadata(path)
+            && (m.permissions().mode() & 0o111) != 0
+        {
+            return 0o755;
+        }
+    }
+    let _ = path;
+    0o644
+}
+
+fn append_tar_file<W: Write>(
+    builder: &mut tar::Builder<W>,
+    tar_rel: &str,
+    src: &Path,
+    mode: u32,
+) -> Result<()> {
+    let mut f = fs::File::open(src)?;
+    let len = f.metadata()?.len();
+    let mut hdr = tar::Header::new_gnu();
+    hdr.set_entry_type(tar::EntryType::Regular);
+    hdr.set_size(len);
+    hdr.set_mode(mode);
+    hdr.set_cksum();
+    builder.append_data(&mut hdr, tar_rel, &mut f)?;
+    Ok(())
+}
+
+fn append_tar_symlink<W: Write>(
+    builder: &mut tar::Builder<W>,
+    tar_rel: &str,
+    link_target: &str,
+) -> Result<()> {
+    let mut hdr = tar::Header::new_gnu();
+    hdr.set_entry_type(tar::EntryType::Symlink);
+    hdr.set_size(0);
+    hdr.set_mode(0o777);
+    hdr.set_cksum();
+    builder.append_link(&mut hdr, tar_rel, link_target)?;
+    Ok(())
+}
+
+fn probe_python_major_minor(py: &Path) -> Option<String> {
     let out = Command::new(py)
         .arg("-c")
         .arg("import sys, sysconfig; ft = 't' if sysconfig.get_config_var('Py_GIL_DISABLED') == 1 else ''; print(f'{sys.version_info[0]}.{sys.version_info[1]}{ft}')")
@@ -1560,6 +2162,11 @@ fn detect_venv_python_version(venv_dir: &Path) -> Option<String> {
     }
     let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (!s.is_empty()).then_some(s)
+}
+
+fn detect_venv_python_version(venv_dir: &Path) -> Option<String> {
+    let py = find_venv_python_exe(venv_dir)?;
+    probe_python_major_minor(&py)
 }
 
 fn find_venv_python_exe(venv_dir: &Path) -> Option<PathBuf> {
@@ -1949,5 +2556,254 @@ mod tests {
         assert!(failed.unwrap_err().to_string().contains("exit code: 1"));
         let timed_out = check_verify_output(exe, None, "", "", "");
         assert!(timed_out.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn uv_python_platform_maps_all_supported_targets() {
+        assert_eq!(
+            uv_python_platform("x86_64-unknown-linux-gnu", "2_28").unwrap(),
+            "x86_64-manylinux_2_28"
+        );
+        assert_eq!(
+            uv_python_platform("aarch64-unknown-linux-gnu", "manylinux_2_17").unwrap(),
+            "aarch64-manylinux_2_17"
+        );
+        assert_eq!(
+            uv_python_platform("aarch64-apple-darwin", "2_28").unwrap(),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(
+            uv_python_platform("x86_64-apple-darwin", "2_28").unwrap(),
+            "x86_64-apple-darwin"
+        );
+        assert_eq!(
+            uv_python_platform("x86_64-pc-windows-msvc", "2_28").unwrap(),
+            "x86_64-pc-windows-msvc"
+        );
+        assert!(uv_python_platform("x86_64-unknown-linux-gnu", "2.28").is_err());
+        assert!(uv_python_platform("wasm32-unknown-unknown", "2_28").is_err());
+    }
+
+    #[test]
+    fn uv_cache_key_changes_with_inputs() {
+        let reqs = vec![(
+            "requirements.txt".to_string(),
+            "fastapi==0.115.0\n".to_string(),
+        )];
+        let deps = vec!["uvicorn".to_string()];
+        let base = compute_uv_cache_key(
+            "x86_64-unknown-linux-gnu",
+            "3.12",
+            "2_28",
+            None,
+            &reqs,
+            &deps,
+        );
+        assert_eq!(base.len(), 24);
+        assert_ne!(
+            base,
+            compute_uv_cache_key(
+                "x86_64-unknown-linux-gnu",
+                "3.12",
+                "2_28",
+                None,
+                &[(
+                    "requirements.txt".to_string(),
+                    "fastapi==0.116.0\n".to_string()
+                )],
+                &deps,
+            )
+        );
+        assert_ne!(
+            base,
+            compute_uv_cache_key(
+                "x86_64-unknown-linux-gnu",
+                "3.12",
+                "2_17",
+                None,
+                &reqs,
+                &deps,
+            )
+        );
+        assert_ne!(
+            base,
+            compute_uv_cache_key(
+                "aarch64-unknown-linux-gnu",
+                "3.12",
+                "2_28",
+                None,
+                &reqs,
+                &deps,
+            )
+        );
+        assert_ne!(
+            base,
+            compute_uv_cache_key(
+                "x86_64-unknown-linux-gnu",
+                "3.14t",
+                "2_28",
+                None,
+                &reqs,
+                &deps,
+            )
+        );
+        assert_ne!(
+            base,
+            compute_uv_cache_key(
+                "x86_64-unknown-linux-gnu",
+                "3.14",
+                "2_28",
+                None,
+                &reqs,
+                &deps,
+            )
+        );
+        assert_ne!(
+            base,
+            compute_uv_cache_key(
+                "x86_64-unknown-linux-gnu",
+                "3.12",
+                "2_28",
+                Some("https://mirror.example/simple"),
+                &reqs,
+                &deps,
+            )
+        );
+    }
+
+    #[test]
+    fn validate_stub_binary_and_adjacent_lookup_enforce_target() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-cli-stub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Minimal ELF64 LE headers for x86_64 (e_machine=62) and aarch64 (e_machine=183).
+        let make_elf = |machine: u16| {
+            let mut b = vec![0u8; 64];
+            b[0..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2; // ELFCLASS64
+            b[5] = 1; // ELFDATA2LSB
+            b[6] = 1; // EV_CURRENT
+            b[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            b[18..20].copy_from_slice(&machine.to_le_bytes());
+            b[20..24].copy_from_slice(&1u32.to_le_bytes());
+            b[52..54].copy_from_slice(&64u16.to_le_bytes());
+            b
+        };
+        let elf_x64 = tmp.join("stub-x64");
+        fs::write(&elf_x64, make_elf(62)).unwrap();
+        let elf_arm = tmp.join("stub-arm");
+        fs::write(&elf_arm, make_elf(183)).unwrap();
+
+        assert!(validate_stub_binary(&elf_x64, "x86_64-unknown-linux-gnu").is_ok());
+        assert!(validate_stub_binary(&elf_x64, "aarch64-unknown-linux-gnu").is_err());
+        assert!(validate_stub_binary(&elf_x64, "x86_64-pc-windows-msvc").is_err());
+        assert!(validate_stub_binary(&elf_arm, "aarch64-unknown-linux-gnu").is_ok());
+
+        // Minimal Mach-O 64-bit LE headers (arm64=0x0100000c, x86_64=0x01000007).
+        let make_macho = |cputype: u32| {
+            let mut b = vec![0u8; 32];
+            b[0..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+            b[4..8].copy_from_slice(&cputype.to_le_bytes());
+            b
+        };
+        let mach_arm = tmp.join("stub-mac-arm");
+        fs::write(&mach_arm, make_macho(0x0100000c)).unwrap();
+        assert!(validate_stub_binary(&mach_arm, "aarch64-apple-darwin").is_ok());
+        assert!(validate_stub_binary(&mach_arm, "x86_64-apple-darwin").is_err());
+
+        // Plain sibling stub is ONLY returned when target == host.
+        fs::write(tmp.join("fast-onepack-stub"), b"host").unwrap();
+        assert_eq!(
+            find_adjacent_stub(
+                &tmp,
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false
+            ),
+            Some(tmp.join("fast-onepack-stub"))
+        );
+        assert_eq!(
+            find_adjacent_stub(
+                &tmp,
+                "aarch64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false
+            ),
+            None
+        );
+        fs::write(
+            tmp.join("fast-onepack-stub-aarch64-unknown-linux-gnu"),
+            b"target",
+        )
+        .unwrap();
+        assert_eq!(
+            find_adjacent_stub(
+                &tmp,
+                "aarch64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false
+            ),
+            Some(tmp.join("fast-onepack-stub-aarch64-unknown-linux-gnu"))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_output_tar_gz_preserves_exec_modes_and_symlinks() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-cli-targz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = tmp.join("app");
+        fs::create_dir_all(dir.join("_internal/runtime/lib")).unwrap();
+        fs::write(dir.join("app"), b"stub").unwrap();
+        fs::write(dir.join("_internal/runtime/lib/libpy.so.1.0"), b"so").unwrap();
+        fs::write(dir.join("_internal/app.fopk"), b"fopk").unwrap();
+
+        let tar_path = tmp.join("app.tar.gz");
+        let exec_paths = BTreeSet::from([
+            "app/app".to_string(),
+            "app/_internal/runtime/lib/libpy.so.1.0".to_string(),
+        ]);
+        let symlinks = BTreeMap::from([(
+            "app/_internal/runtime/lib/libpy.so".to_string(),
+            "libpy.so.1.0".to_string(),
+        )]);
+        write_output_tar_gz(&tar_path, "app", &dir, &[], &exec_paths, &symlinks).unwrap();
+
+        let f = fs::File::open(&tar_path).unwrap();
+        let gz = flate2::read::GzDecoder::new(f);
+        let mut archive = tar::Archive::new(gz);
+        let mut seen = BTreeMap::new();
+        for entry_res in archive.entries().unwrap() {
+            let entry = entry_res.unwrap();
+            let p = entry.path().unwrap().to_string_lossy().replace('\\', "/");
+            let mode = entry.header().mode().unwrap();
+            let link = entry
+                .link_name()
+                .unwrap()
+                .map(|l| l.to_string_lossy().into_owned());
+            seen.insert(p, (mode, link));
+        }
+        assert_eq!(seen.get("app/app").unwrap().0 & 0o777, 0o755);
+        assert_eq!(
+            seen.get("app/_internal/runtime/lib/libpy.so.1.0")
+                .unwrap()
+                .0
+                & 0o777,
+            0o755
+        );
+        assert_eq!(seen.get("app/_internal/app.fopk").unwrap().0 & 0o777, 0o644);
+        assert_eq!(
+            seen.get("app/_internal/runtime/lib/libpy.so")
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("libpy.so.1.0")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

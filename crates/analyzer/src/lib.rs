@@ -16,7 +16,7 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 use crate::imports::{parse_imports, resolve_import_targets};
-use crate::native::list_dynamic_deps;
+use crate::native::{list_dynamic_deps, normalize_dep_name};
 use crate::rules::{RuleError, load_builtin_rules, load_rule_file};
 
 #[derive(Debug, Error)]
@@ -44,6 +44,20 @@ pub struct AnalyzeRequest {
     pub include_packages: Vec<String>,
     pub rule_files: Vec<PathBuf>,
     pub qt_trim: QtTrimOptions,
+    /// Target OS (`"windows"`, `"linux"`, `"macos"`); defaults to host OS when `None`.
+    pub target_os: Option<String>,
+}
+
+/// Derive a normalized OS name (`"windows"`, `"linux"`, `"macos"`) from a Rust target triple.
+pub fn target_os_from_triple(target: &str) -> &'static str {
+    let lower = target.to_ascii_lowercase();
+    if lower.contains("windows") {
+        "windows"
+    } else if lower.contains("darwin") || lower.contains("macos") {
+        "macos"
+    } else {
+        "linux"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -188,8 +202,9 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         .into_iter()
         .map(|(p, is_user)| (normalize_path(&p), is_user))
         .collect();
-    let mut index = index_python_modules(&normalized_roots, &excludes, &ignore_dirs);
-    index_pth_dirs(&site_dirs, &excludes, &mut index);
+    let target_os = req.target_os.as_deref().unwrap_or(std::env::consts::OS);
+    let mut index = index_python_modules(&normalized_roots, &excludes, &ignore_dirs, target_os);
+    index_pth_dirs(&site_dirs, &excludes, target_os, &mut index);
     let mut modules_map: BTreeMap<String, PythonModuleFile> = BTreeMap::new();
     let mut assets_map: BTreeMap<String, SiteAssetFile> = BTreeMap::new();
     let mut dist_info_prefixes: BTreeSet<String> = BTreeSet::new();
@@ -261,6 +276,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                 &index,
                 &excludes,
                 &excluded_asset_prefixes,
+                target_os,
                 &mut modules_map,
                 &mut assets_map,
                 &mut seen_imports,
@@ -406,7 +422,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         // 3. Fire any declarative rules triggered by discovered top-level packages.
         let mut added_new = false;
         for rule in &rules {
-            if triggered_rules.contains(&rule.name) {
+            if triggered_rules.contains(&rule.name) || !rule.matches_target_os(target_os) {
                 continue;
             }
             if rule.triggers.iter().any(|t| visited_top_levels.contains(t)) {
@@ -498,7 +514,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
                             source_path: path.clone(),
                             rel_path: fname.clone(),
                             is_native: true,
-                            executable: is_exec_asset(&fname),
+                            executable: is_exec_asset(&path, &fname, target_os),
                         });
                 }
             }
@@ -511,6 +527,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         &site_dirs,
         &libs_dirs,
         &excluded_asset_prefixes,
+        target_os,
         &mut assets_map,
     );
     collect_dist_info(&site_dirs, &dist_info_prefixes, &mut assets_map);
@@ -553,7 +570,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
     let mut unresolved_native_deps = Vec::new();
     for (owner, deps) in dep_scan {
         for dep in deps {
-            let dep_lower = dep.to_ascii_lowercase();
+            let dep_lower = normalize_dep_name(&dep);
             if !known_native_names.contains(&dep_lower) {
                 unresolved_native_deps.push((owner.clone(), dep));
             }
@@ -620,6 +637,7 @@ fn index_python_modules(
     roots: &[(PathBuf, bool)],
     excludes: &BTreeSet<String>,
     ignore_dirs: &[PathBuf],
+    target_os: &str,
 ) -> ModuleIndex {
     let mut modules = HashMap::new();
     let mut native_modules = HashMap::new();
@@ -682,7 +700,7 @@ fn index_python_modules(
                 && let Some(mod_name) = native_ext_module_name(&rel_slash)
                 && !is_excluded(&mod_name, excludes)
             {
-                let executable = is_exec_asset(&rel_slash);
+                let executable = is_exec_asset(path, &rel_slash, target_os);
                 native_modules
                     .entry(mod_name)
                     .or_insert(IndexedNativeModule {
@@ -703,7 +721,7 @@ fn index_python_modules(
 ///
 /// Blank lines, `#` comments, executable `import ...` lines, absolute paths, `..` escapes above
 /// `site_dir`, missing directories, and duplicate entries are ignored safely.
-fn parse_pth_entries(site_dir: &Path, content: &str) -> Vec<PathBuf> {
+fn parse_pth_entries(site_dir: &Path, content: &str, target_os: &str) -> Vec<PathBuf> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut dirs = Vec::new();
@@ -743,7 +761,7 @@ fn parse_pth_entries(site_dir: &Path, content: &str) -> Vec<PathBuf> {
             continue;
         }
         let joined = parts.join("/");
-        let dedup_key = if cfg!(windows) {
+        let dedup_key = if target_os.eq_ignore_ascii_case("windows") {
             joined.to_ascii_lowercase()
         } else {
             joined
@@ -763,7 +781,7 @@ fn parse_pth_entries(site_dir: &Path, content: &str) -> Vec<PathBuf> {
 }
 
 /// Discover and deduplicate all valid relative directories declared by `*.pth` files in `site_dir`.
-fn discover_pth_dirs(site_dir: &Path) -> Vec<PathBuf> {
+fn discover_pth_dirs(site_dir: &Path, target_os: &str) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(site_dir) else {
         return Vec::new();
     };
@@ -786,7 +804,7 @@ fn discover_pth_dirs(site_dir: &Path) -> Vec<PathBuf> {
             continue;
         };
         let content = String::from_utf8_lossy(&bytes);
-        for dir in parse_pth_entries(site_dir, &content) {
+        for dir in parse_pth_entries(site_dir, &content, target_os) {
             if seen.insert(dir.clone()) {
                 out.push(dir);
             }
@@ -797,9 +815,14 @@ fn discover_pth_dirs(site_dir: &Path) -> Vec<PathBuf> {
 
 /// Index `.py` modules, packages (subdirs with `__init__.py`), and native extensions inside all
 /// directories referenced by `*.pth` files in `site_dirs`, flattening their paths to `site/` root.
-fn index_pth_dirs(site_dirs: &[PathBuf], excludes: &BTreeSet<String>, index: &mut ModuleIndex) {
+fn index_pth_dirs(
+    site_dirs: &[PathBuf],
+    excludes: &BTreeSet<String>,
+    target_os: &str,
+    index: &mut ModuleIndex,
+) {
     for sp in site_dirs {
-        let pth_dirs = discover_pth_dirs(sp);
+        let pth_dirs = discover_pth_dirs(sp, target_os);
         if pth_dirs.is_empty() {
             continue;
         }
@@ -859,7 +882,7 @@ fn index_pth_dirs(site_dirs: &[PathBuf], excludes: &BTreeSet<String>, index: &mu
                 } else if let Some(mod_name) = native_ext_module_name(&rel_slash)
                     && !is_excluded(&mod_name, excludes)
                 {
-                    let executable = is_exec_asset(&rel_slash);
+                    let executable = is_exec_asset(path, &rel_slash, target_os);
                     index
                         .native_modules
                         .entry(mod_name)
@@ -927,6 +950,7 @@ fn collect_whole_package(
     index: &ModuleIndex,
     excludes: &BTreeSet<String>,
     excluded_asset_prefixes: &[String],
+    target_os: &str,
     modules_map: &mut BTreeMap<String, PythonModuleFile>,
     assets_map: &mut BTreeMap<String, SiteAssetFile>,
     seen_imports: &mut BTreeSet<String>,
@@ -973,7 +997,7 @@ fn collect_whole_package(
                     .entry(rel_slash.clone())
                     .or_insert_with(|| SiteAssetFile {
                         source_path: path.to_path_buf(),
-                        executable: is_exec_asset(&rel_slash),
+                        executable: is_exec_asset(path, &rel_slash, target_os),
                         rel_path: rel_slash,
                         is_native,
                     });
@@ -990,10 +1014,10 @@ fn collect_whole_package(
                     assets_map
                         .entry(fname.clone())
                         .or_insert_with(|| SiteAssetFile {
+                            executable: is_exec_asset(&path, &fname, target_os),
                             source_path: path,
                             rel_path: fname.clone(),
                             is_native: true,
-                            executable: is_exec_asset(&fname),
                         });
                 }
             }
@@ -1005,6 +1029,7 @@ fn collect_libs_dirs(
     site_dirs: &[PathBuf],
     libs_dirs: &BTreeSet<String>,
     excluded_asset_prefixes: &[String],
+    target_os: &str,
     assets_map: &mut BTreeMap<String, SiteAssetFile>,
 ) {
     if libs_dirs.is_empty() {
@@ -1046,7 +1071,7 @@ fn collect_libs_dirs(
                     .entry(rel_slash.clone())
                     .or_insert_with(|| SiteAssetFile {
                         source_path: file_path.to_path_buf(),
-                        executable: is_exec_asset(&rel_slash),
+                        executable: is_exec_asset(file_path, &rel_slash, target_os),
                         rel_path: rel_slash,
                         is_native,
                     });
@@ -1331,8 +1356,47 @@ fn is_native_ext(rel_or_name: &str) -> bool {
         || lower.ends_with(".dylib")
 }
 
-fn is_exec_asset(rel_or_name: &str) -> bool {
-    is_native_ext(rel_or_name) || rel_or_name.to_ascii_lowercase().ends_with(".exe")
+fn is_exec_asset(source_path: &Path, rel_or_name: &str, target_os: &str) -> bool {
+    if is_native_ext(rel_or_name) || rel_or_name.to_ascii_lowercase().ends_with(".exe") {
+        return true;
+    }
+    if !target_os.eq_ignore_ascii_case("windows") {
+        let fname = rel_or_name.rsplit('/').next().unwrap_or(rel_or_name);
+        if !fname.contains('.') {
+            return has_elf_or_macho_magic(source_path);
+        }
+    }
+    false
+}
+
+fn has_elf_or_macho_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    if n < 4 {
+        return false;
+    }
+    let m = [buf[0], buf[1], buf[2], buf[3]];
+    if m == [0x7f, b'E', b'L', b'F']
+        || matches!(
+            m,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+        )
+    {
+        return true;
+    }
+    // Disambiguate Mach-O universal fat magic from Java class files (major version >= 45).
+    m == [0xca, 0xfe, 0xba, 0xbe]
+        && n >= 8
+        && u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) <= 20
 }
 
 #[cfg(test)]
@@ -1394,6 +1458,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -1437,6 +1502,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -1488,6 +1554,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -1577,6 +1644,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -1684,6 +1752,7 @@ mod tests {
             include_packages: vec!["numpy".into()],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -1751,6 +1820,7 @@ mod tests {
             include_packages: vec!["cv2".into()],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -1847,6 +1917,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -1906,6 +1977,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -2011,6 +2083,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -2042,6 +2115,7 @@ mod tests {
             include_packages: vec!["greenlet".into()],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
         let whole_assets: BTreeSet<&str> = whole_res
@@ -2142,6 +2216,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -2182,6 +2257,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
         assert!(no_tz.triggered_rules.iter().any(|r| r == "tzdata"));
@@ -2280,6 +2356,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: Some("windows".into()),
         })
         .unwrap();
 
@@ -2338,6 +2415,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
         assert!(!plain_res.triggered_rules.iter().any(|r| r == "pywin32"));
@@ -2360,6 +2438,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: Some("windows".into()),
         })
         .unwrap();
         assert!(sec_res.triggered_rules.iter().any(|r| r == "pywin32"));
@@ -2411,7 +2490,7 @@ mod tests {
              ..\n"
         );
 
-        let dirs = parse_pth_entries(&sp, &content);
+        let dirs = parse_pth_entries(&sp, &content, "windows");
         assert_eq!(
             dirs,
             vec![
@@ -2444,6 +2523,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
         let mods: BTreeMap<&str, &str> = res
@@ -2512,6 +2592,7 @@ mod tests {
             include_packages: vec![],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -2596,6 +2677,7 @@ mod tests {
             ],
             rule_files: vec![],
             qt_trim: QtTrimOptions::default(),
+            target_os: None,
         })
         .unwrap();
 
@@ -2622,6 +2704,108 @@ mod tests {
         assert!(is_non_runtime_package_asset(".agents/notes.md"));
         assert!(is_non_runtime_package_asset("pkg/Foo.PXD"));
         assert!(!is_non_runtime_package_asset("pkg/custom_worker.js"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn target_os_filters_pywin32_rule_and_pth_dedup() {
+        let tmp = temp_dir("target-os-filter");
+        let app_dir = tmp.join("app_src");
+        let sp = tmp.join("site-packages");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(sp.join("docker")).unwrap();
+        fs::create_dir_all(sp.join("win32")).unwrap();
+        fs::create_dir_all(sp.join("Win32")).unwrap();
+        fs::create_dir_all(sp.join("pywin32_system32")).unwrap();
+        fs::write(sp.join("docker/__init__.py"), "").unwrap();
+        fs::write(sp.join("pywin32_system32/pywintypes312.dll"), b"dll").unwrap();
+        let entry = app_dir.join("app.py");
+        fs::write(&entry, "import docker\n").unwrap();
+
+        for os in ["linux", "macos"] {
+            let res = analyze_project(&AnalyzeRequest {
+                entry_file: entry.clone(),
+                entry_module: "app".into(),
+                venv_dir: None,
+                extra_site_dirs: vec![sp.clone()],
+                extra_src_dirs: vec![],
+                extra_ignore_dirs: vec![],
+                hidden_imports: vec![],
+                exclude_modules: vec![],
+                include_packages: vec![],
+                rule_files: vec![],
+                qt_trim: QtTrimOptions::default(),
+                target_os: Some(os.into()),
+            })
+            .unwrap();
+            assert!(
+                !res.triggered_rules.iter().any(|r| r == "pywin32"),
+                "pywin32 must not trigger on {os}"
+            );
+            assert!(
+                !res.assets.iter().any(|a| a.rel_path == "pywintypes312.dll"),
+                "pywin32 DLLs must not be collected on {os}"
+            );
+        }
+
+        let win_res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp.clone()],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+            target_os: Some("windows".into()),
+        })
+        .unwrap();
+        assert!(win_res.triggered_rules.iter().any(|r| r == "pywin32"));
+        assert!(
+            win_res
+                .assets
+                .iter()
+                .any(|a| a.rel_path == "pywintypes312.dll")
+        );
+
+        // Verify target-OS `.pth` case-sensitivity dedup (independent of host OS).
+        let pth = "win32\nWin32\n";
+        let win_dirs = parse_pth_entries(&sp, pth, "windows");
+        assert_eq!(win_dirs.len(), 1);
+        let linux_dirs = parse_pth_entries(&sp, pth, "linux");
+        assert_eq!(linux_dirs.len(), 2);
+
+        // Verify extensionless ELF/Mach-O helper detection on Unix targets only.
+        let helper = tmp.join("QtWebEngineProcess");
+        fs::write(&helper, b"\x7fELF\x02\x01\x01\x00rest").unwrap();
+        assert!(is_exec_asset(
+            &helper,
+            "PySide6/Qt/libexec/QtWebEngineProcess",
+            "linux"
+        ));
+        assert!(!is_exec_asset(
+            &helper,
+            "PySide6/Qt/libexec/QtWebEngineProcess",
+            "windows"
+        ));
+        let macho = tmp.join("MachHelper");
+        fs::write(&macho, [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]).unwrap();
+        assert!(is_exec_asset(
+            &macho,
+            "PySide6/Qt/libexec/MachHelper",
+            "macos"
+        ));
+        let text = tmp.join("README");
+        fs::write(&text, b"not a binary").unwrap();
+        assert!(!is_exec_asset(&text, "pkg/README", "linux"));
+
+        assert_eq!(target_os_from_triple("x86_64-pc-windows-msvc"), "windows");
+        assert_eq!(target_os_from_triple("aarch64-apple-darwin"), "macos");
+        assert_eq!(target_os_from_triple("x86_64-unknown-linux-gnu"), "linux");
 
         let _ = fs::remove_dir_all(&tmp);
     }

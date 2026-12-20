@@ -88,6 +88,21 @@ pub fn max_glibc_version(path: &Path) -> Option<(u32, u32, u32)> {
     max_glibc_version_from_bytes(&bytes)
 }
 
+/// Normalize a dynamic library dependency name for basename matching, stripping Mach-O
+/// `@rpath/`, `@loader_path/`, and `@executable_path/` prefixes as well as directory components.
+pub fn normalize_dep_name(dep: &str) -> String {
+    let stripped = dep
+        .strip_prefix("@rpath/")
+        .or_else(|| dep.strip_prefix("@loader_path/"))
+        .or_else(|| dep.strip_prefix("@executable_path/"))
+        .unwrap_or(dep);
+    stripped
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(stripped)
+        .to_ascii_lowercase()
+}
+
 /// Inspect a PE (`.dll`/`.pyd`), ELF (`.so`), or Mach-O (`.dylib`) binary and return
 /// its direct dynamic library dependency names (excluding common OS system libraries).
 pub fn list_dynamic_deps(path: &Path) -> Vec<String> {
@@ -227,5 +242,27 @@ mod tests {
         ] {
             assert!(!is_vcredist_dll(other), "unexpected match for {other}");
         }
+    }
+
+    #[test]
+    fn normalize_dep_name_strips_macho_prefixes_and_paths() {
+        assert_eq!(
+            normalize_dep_name("@rpath/libQt6Core.6.dylib"),
+            "libqt6core.6.dylib"
+        );
+        assert_eq!(
+            normalize_dep_name("@loader_path/../lib/libssl.3.dylib"),
+            "libssl.3.dylib"
+        );
+        assert_eq!(
+            normalize_dep_name("@executable_path/libfoo.dylib"),
+            "libfoo.dylib"
+        );
+        assert_eq!(
+            normalize_dep_name("/usr/local/lib/libz.dylib"),
+            "libz.dylib"
+        );
+        assert_eq!(normalize_dep_name("C:\\Windows\\foo.dll"), "foo.dll");
+        assert_eq!(normalize_dep_name("libopenblas.so.0"), "libopenblas.so.0");
     }
 }

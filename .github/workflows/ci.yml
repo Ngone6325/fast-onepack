@@ -31,6 +31,20 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --workspace --release
+      - name: Upload Linux x64 stub for cross-pack smoke test
+        if: matrix.runner == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-stub-linux-x64
+          path: target/release/fast-onepack-stub
+          retention-days: 1
+      - name: Upload Windows x64 CLI for cross-pack smoke test
+        if: matrix.runner == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-cli-windows
+          path: target/release/fast-onepack.exe
+          retention-days: 1
 
   smoke:
     name: Smoke Python ${{ matrix.python-version }} (${{ matrix.runner }})
@@ -332,3 +346,77 @@ jobs:
           } finally {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
           }
+
+  cross-pack-build:
+    name: Cross-pack build (Windows -> Linux x64)
+    runs-on: windows-latest
+    needs: [rust]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-cli-windows
+          path: ci-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-stub-linux-x64
+          path: ci-stub
+      - name: Cross-pack FastAPI + orjson for x86_64-unknown-linux-gnu
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\ci-bin\fast-onepack.exe build examples/fastapi_demo/app.py `
+            --entry app:app `
+            --target x86_64-unknown-linux-gnu `
+            --python 3.12 `
+            --dep fastapi --dep pydantic --dep uvicorn --dep orjson `
+            --tar-gz `
+            --stub-path .\ci-stub\fast-onepack-stub `
+            --name xplat-api `
+            --out-dir dist-xplat `
+            --port 18082
+          if ($LASTEXITCODE -ne 0) { throw "cross-pack build failed with $LASTEXITCODE" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-xplat-linux-x64
+          path: dist-xplat/xplat-api.tar.gz
+          retention-days: 1
+
+  cross-pack-run:
+    name: Cross-pack run (Linux x64)
+    runs-on: ubuntu-latest
+    needs: [cross-pack-build]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-xplat-linux-x64
+          path: xplat
+      - name: Extract and verify cross-packed Linux binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd xplat
+          tar -xzf xplat-api.tar.gz
+          test -x ./xplat-api
+          FAST_ONEPACK_VERIFY=1 ./xplat-api | tee verify.log
+          grep -q '^\[fast-onepack-verify\] ok:' verify.log
+          ./xplat-api --port 18082 &
+          PID=$!
+          trap 'pkill -P "$PID" 2>/dev/null || true; kill "$PID" 2>/dev/null || true' EXIT
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -sf --max-time 5 http://127.0.0.1:18082/health; then
+              READY=1
+              break
+            fi
+            sleep 0.25
+          done
+          test "$READY" = "1"
+          echo ""
+          pkill -P "$PID" 2>/dev/null || true
+          kill "$PID" 2>/dev/null || true
+          wait "$PID" 2>/dev/null || true
+          trap - EXIT

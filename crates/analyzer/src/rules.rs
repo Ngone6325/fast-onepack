@@ -22,6 +22,9 @@ pub enum RuleError {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PackageRule {
     pub name: String,
+    /// Optional target OS filter (e.g. `["windows"]`, `["linux", "macos"]`). Empty matches all.
+    #[serde(default)]
+    pub target_os: Vec<String>,
     /// Top-level modules that activate this rule when imported.
     #[serde(default)]
     pub triggers: Vec<String>,
@@ -48,6 +51,17 @@ pub struct PackageRule {
     /// matched case-insensitively and collected recursively as assets.
     #[serde(default)]
     pub include_libs_dirs: Vec<String>,
+}
+
+impl PackageRule {
+    /// Return true if this rule applies to `target_os` (`"windows"`, `"linux"`, `"macos"`).
+    pub fn matches_target_os(&self, target_os: &str) -> bool {
+        self.target_os.is_empty()
+            || self
+                .target_os
+                .iter()
+                .any(|os| os.eq_ignore_ascii_case(target_os))
+    }
 }
 
 const BUILTIN_RULES: &[(&str, &str)] = &[
@@ -243,6 +257,11 @@ mod tests {
         }
 
         let pywin32 = rules.iter().find(|r| r.name == "pywin32").unwrap();
+        assert_eq!(pywin32.target_os, vec!["windows"]);
+        assert!(pywin32.matches_target_os("windows"));
+        assert!(pywin32.matches_target_os("Windows"));
+        assert!(!pywin32.matches_target_os("linux"));
+        assert!(!pywin32.matches_target_os("macos"));
         for t in [
             "docker",
             "win32api",

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -12,6 +12,11 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 const PBS_REPO: &str = "astral-sh/python-build-standalone";
+const FAST_ONEPACK_REPO: &str = "Ngone6325/fast-onepack";
+/// Sidecar recording tar symlinks when extracting a Unix PBS tarball on a non-Unix host.
+const SYMLINKS_SIDECAR: &str = ".symlinks.json";
+/// Sidecar recording POSIX executable paths (`mode & 0o111 != 0`) for cross-extracted Unix runtimes.
+const MODES_SIDECAR: &str = ".modes.json";
 /// Verified fallback release tag if GitHub API lookup is unavailable or rate-limited.
 pub const DEFAULT_FALLBACK_TAG: &str = "20261215";
 /// Last `python-build-standalone` release tag containing Python 3.10 builds.
@@ -152,6 +157,30 @@ pub fn default_cache_root() -> PathBuf {
 
 pub fn runtime_cache_dir() -> PathBuf {
     default_cache_root().join("runtimes")
+}
+
+pub fn stubs_cache_dir() -> PathBuf {
+    default_cache_root().join("stubs")
+}
+
+pub fn stub_binary_name(target: &str, windowed: bool) -> &'static str {
+    if is_windows_target(target) {
+        if windowed {
+            "fast-onepack-stubw.exe"
+        } else {
+            "fast-onepack-stub.exe"
+        }
+    } else {
+        "fast-onepack-stub"
+    }
+}
+
+fn needs_unix_sidecars(target: &str) -> bool {
+    !cfg!(unix) && !is_windows_target(target)
+}
+
+fn runtime_has_unix_sidecars(root_dir: &Path) -> bool {
+    root_dir.join(SYMLINKS_SIDECAR).is_file() && root_dir.join(MODES_SIDECAR).is_file()
 }
 
 /// Resolved standalone Python runtime living in the local cache.
@@ -305,8 +334,9 @@ pub fn ensure_runtime(opts: &FetchOptions) -> Result<ResolvedRuntime> {
         let (ver, tag) = parse_pbs_filename(file_name)
             .unwrap_or_else(|| (opts.python_version.clone(), "local".to_string()));
         let dest = cache_base.join(format!("{ver}+{tag}"));
-        if !dest.join(".ready").is_file() {
-            extract_pbs_tarball(tarball, &dest)?;
+        let sidecars_ok = !needs_unix_sidecars(&opts.target) || runtime_has_unix_sidecars(&dest);
+        if !dest.join(".ready").is_file() || !sidecars_ok {
+            extract_pbs_tarball(tarball, &dest, &opts.target)?;
         }
         return Ok(ResolvedRuntime {
             python_version: ver,
@@ -317,20 +347,22 @@ pub fn ensure_runtime(opts: &FetchOptions) -> Result<ResolvedRuntime> {
         });
     }
 
-    // 2. Reuse matching cached runtime if already extracted.
+    // 2. Reuse matching cached runtime if already extracted (and has sidecars on cross-Unix Windows extract).
     if let Some(cached) = find_cached_runtime(
         &cache_base,
         &opts.python_version,
         opts.release_tag.as_deref(),
         &opts.target,
-    ) {
+    ) && (!needs_unix_sidecars(&opts.target) || runtime_has_unix_sidecars(&cached.root_dir))
+    {
         return Ok(cached);
     }
 
     // 3. Resolve release metadata from GitHub Releases (or fallback pinned tag).
     let (tag, asset_name, download_url, ver) = resolve_release_asset(opts)?;
     let dest = cache_base.join(format!("{ver}+{tag}"));
-    if dest.join(".ready").is_file() {
+    let sidecars_ok = !needs_unix_sidecars(&opts.target) || runtime_has_unix_sidecars(&dest);
+    if dest.join(".ready").is_file() && sidecars_ok {
         return Ok(ResolvedRuntime {
             python_version: ver,
             release_tag: tag,
@@ -352,22 +384,14 @@ pub fn ensure_runtime(opts: &FetchOptions) -> Result<ResolvedRuntime> {
     if !opts.skip_checksum
         && let Some(expected) = fetch_expected_sha256(&tag, &asset_name)
     {
-        let actual = sha256_file(&tar_path)?;
-        if !actual.eq_ignore_ascii_case(&expected) {
-            let _ = fs::remove_file(&tar_path);
-            return Err(RuntimeError::ChecksumMismatch {
-                asset: asset_name,
-                expected,
-                actual,
-            });
-        }
+        verify_sha256_file(&tar_path, &asset_name, &expected)?;
     }
 
     eprintln!(
         "[fast-onepack] extracting {asset_name} -> {}",
         dest.display()
     );
-    extract_pbs_tarball(&tar_path, &dest)?;
+    extract_pbs_tarball(&tar_path, &dest, &opts.target)?;
 
     Ok(ResolvedRuntime {
         python_version: ver,
@@ -378,7 +402,7 @@ pub fn ensure_runtime(opts: &FetchOptions) -> Result<ResolvedRuntime> {
     })
 }
 
-fn find_cached_runtime(
+pub fn find_cached_runtime(
     cache_base: &Path,
     requested_version: &str,
     required_tag: Option<&str>,
@@ -500,24 +524,241 @@ fn resolve_release_asset(opts: &FetchOptions) -> Result<(String, String, String,
     Ok((tag, asset_name, url, ver))
 }
 
-fn fetch_expected_sha256(tag: &str, asset_name: &str) -> Option<String> {
-    let url = format!("https://github.com/{PBS_REPO}/releases/download/{tag}/SHA256SUMS");
-    let resp = ureq::get(&url)
-        .set("User-Agent", "fast-onepack/0.1")
-        .call()
-        .ok()?;
-    let text = resp.into_string().ok()?;
+/// Parse a GNU `sha256sum`-format text file and return the hex digest matching `asset_name`.
+pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(sum), Some(name)) = (parts.next(), parts.next()) else {
             continue;
         };
         let clean = name.trim_start_matches('*');
-        if clean == asset_name {
-            return Some(sum.to_string());
+        if clean == asset_name && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(sum.to_ascii_lowercase());
         }
     }
     None
+}
+
+/// Verify a file's SHA-256 digest, deleting the file on mismatch.
+pub fn verify_sha256_file(path: &Path, asset_name: &str, expected: &str) -> Result<()> {
+    let actual = sha256_file(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = fs::remove_file(path);
+        return Err(RuntimeError::ChecksumMismatch {
+            asset: asset_name.to_string(),
+            expected: expected.to_string(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+enum Sha256Lookup {
+    Found(String),
+    MissingInFile,
+    NotFound,
+    Unavailable(String),
+}
+
+fn fetch_release_sha256(url: &str, asset_name: &str) -> Sha256Lookup {
+    match ureq::get(url).set("User-Agent", "fast-onepack/0.1").call() {
+        Ok(resp) => match resp.into_string() {
+            Ok(text) => match parse_sha256sums(&text, asset_name) {
+                Some(sum) => Sha256Lookup::Found(sum),
+                None => Sha256Lookup::MissingInFile,
+            },
+            Err(e) => Sha256Lookup::Unavailable(e.to_string()),
+        },
+        Err(ureq::Error::Status(404, _)) => Sha256Lookup::NotFound,
+        Err(e) => Sha256Lookup::Unavailable(e.to_string()),
+    }
+}
+
+fn fetch_expected_sha256(tag: &str, asset_name: &str) -> Option<String> {
+    let url = format!("https://github.com/{PBS_REPO}/releases/download/{tag}/SHA256SUMS");
+    match fetch_release_sha256(&url, asset_name) {
+        Sha256Lookup::Found(sum) => Some(sum),
+        _ => None,
+    }
+}
+
+/// Download (or reuse cached) `fast-onepack-stub` binary from GitHub Releases direct URL.
+///
+/// Verifies `SHA256SUMS` strictly when the release publishes one (HTTP 200), and warns once
+/// and proceeds when `SHA256SUMS` returns 404 (e.g. older releases such as `v0.4.1`).
+pub fn ensure_stub(stub_version: &str, target: &str, windowed: bool) -> Result<PathBuf> {
+    if !is_supported_target(target) {
+        return Err(RuntimeError::UnsupportedTarget(target.to_string()));
+    }
+    let tag = stub_version.trim();
+    let stub_name = stub_binary_name(target, windowed);
+    let dest_dir = stubs_cache_dir().join(tag).join(target);
+    let ready_stub = dest_dir.join(stub_name);
+    if dest_dir.join(".ready").is_file() && ready_stub.is_file() {
+        return Ok(ready_stub);
+    }
+
+    let ext = if is_windows_target(target) {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let asset_name = format!("fast-onepack-{target}.{ext}");
+    let download_url =
+        format!("https://github.com/{FAST_ONEPACK_REPO}/releases/download/{tag}/{asset_name}");
+    let sums_url =
+        format!("https://github.com/{FAST_ONEPACK_REPO}/releases/download/{tag}/SHA256SUMS");
+
+    let downloads_dir = default_cache_root().join("downloads");
+    fs::create_dir_all(&downloads_dir)?;
+    let archive_path = downloads_dir.join(format!("{tag}-{asset_name}"));
+
+    if !archive_path.is_file() {
+        eprintln!("[fast-onepack] downloading stub archive {tag}/{asset_name} ...");
+        download_file(&download_url, &archive_path)?;
+    }
+
+    match fetch_release_sha256(&sums_url, &asset_name) {
+        Sha256Lookup::Found(expected) => {
+            verify_sha256_file(&archive_path, &asset_name, &expected)?;
+        }
+        Sha256Lookup::MissingInFile => {
+            return Err(RuntimeError::Http(format!(
+                "SHA256SUMS for {tag} did not contain an entry for {asset_name}"
+            )));
+        }
+        Sha256Lookup::NotFound => {
+            eprintln!(
+                "[fast-onepack] warning: SHA256SUMS not published for release {tag}; proceeding without checksum verification"
+            );
+        }
+        Sha256Lookup::Unavailable(reason) => {
+            eprintln!(
+                "[fast-onepack] warning: could not fetch SHA256SUMS for release {tag} ({reason}); proceeding without checksum verification"
+            );
+        }
+    }
+
+    extract_stub_archive(&archive_path, &dest_dir, target)?;
+    if !ready_stub.is_file() {
+        return Err(RuntimeError::Http(format!(
+            "downloaded archive {asset_name} ({tag}) did not contain {stub_name}"
+        )));
+    }
+    Ok(ready_stub)
+}
+
+fn is_wanted_stub_file(name: &str, target: &str) -> bool {
+    if is_windows_target(target) {
+        name == "fast-onepack-stub.exe" || name == "fast-onepack-stubw.exe"
+    } else {
+        name == "fast-onepack-stub"
+    }
+}
+
+fn extract_stub_archive(archive_path: &Path, dest_dir: &Path, target: &str) -> Result<()> {
+    let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let dir_name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("stub");
+    let tmp_dir = parent.join(format!("{dir_name}.tmp-{}", std::process::id()));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    fs::create_dir_all(&tmp_dir)?;
+
+    let extract_res = if is_windows_target(target) {
+        extract_stub_zip(archive_path, &tmp_dir, target)
+    } else {
+        extract_stub_tar_gz(archive_path, &tmp_dir, target)
+    }
+    .and_then(|()| {
+        fs::write(tmp_dir.join(".ready"), b"ok")?;
+        Ok(())
+    });
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
+    // Replace stale cache dir atomically when `.ready` or stub binary was missing.
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(dest_dir);
+    }
+    if let Err(err) = fs::rename(&tmp_dir, dest_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if dest_dir.join(".ready").is_file() {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn extract_stub_tar_gz(tar_gz: &Path, tmp_dir: &Path, target: &str) -> Result<()> {
+    let file = File::open(tar_gz)?;
+    let gz = GzDecoder::new(io::BufReader::with_capacity(1 << 20, file));
+    let mut archive = TarArchive::new(gz);
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.into_owned();
+        for comp in path.components() {
+            match comp {
+                Component::Normal(_) | Component::CurDir => {}
+                _ => return Err(RuntimeError::UnsafeTarPath(path.display().to_string())),
+            }
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_wanted_stub_file(fname, target) {
+            continue;
+        }
+        let out_path = tmp_dir.join(fname);
+        let mut out_file = File::create(&out_path)?;
+        io::copy(&mut entry, &mut out_file)?;
+        drop(out_file);
+        #[cfg(unix)]
+        {
+            let _ = fast_onepack_archive::set_executable_bit(&out_path);
+        }
+    }
+    Ok(())
+}
+
+fn extract_stub_zip(zip_path: &Path, tmp_dir: &Path, target: &str) -> Result<()> {
+    let file = File::open(zip_path)?;
+    let mut archive =
+        zip::ZipArchive::new(io::BufReader::with_capacity(1 << 20, file)).map_err(|e| {
+            RuntimeError::Http(format!("failed to read zip {}: {e}", zip_path.display()))
+        })?;
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| RuntimeError::Http(format!("failed to read zip entry {idx}: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            return Err(RuntimeError::UnsafeTarPath(entry.name().to_string()));
+        };
+        let Some(fname) = enclosed.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_wanted_stub_file(fname, target) {
+            continue;
+        }
+        let out_path = tmp_dir.join(fname);
+        let mut out_file = File::create(&out_path)?;
+        io::copy(&mut entry, &mut out_file)?;
+    }
+    Ok(())
 }
 
 fn download_file(url: &str, dest: &Path) -> Result<()> {
@@ -526,7 +767,9 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
         .call()
         .map_err(|e| RuntimeError::Http(format!("failed to download {url}: {e}")))?;
 
-    let tmp = dest.with_extension("tar.gz.part");
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(".part");
+    let tmp = PathBuf::from(tmp_os);
     let mut reader = resp.into_reader();
     let mut writer = io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
     io::copy(&mut reader, &mut writer)?;
@@ -568,7 +811,7 @@ pub fn parse_pbs_filename(name: &str) -> Option<(String, String)> {
     Some((version, tag.to_string()))
 }
 
-fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path) -> Result<()> {
+fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path, target: &str) -> Result<()> {
     let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let dir_name = dest_dir
@@ -584,6 +827,9 @@ fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path) -> Result<()> {
     let file = File::open(tar_gz)?;
     let gz = GzDecoder::new(io::BufReader::with_capacity(1 << 20, file));
     let mut archive = TarArchive::new(gz);
+    let record_unix_sidecars = needs_unix_sidecars(target);
+    let mut symlinks: BTreeMap<String, String> = BTreeMap::new();
+    let mut exec_modes: BTreeSet<String> = BTreeSet::new();
 
     let extract_res = (|| -> Result<()> {
         for entry_res in archive.entries()? {
@@ -605,17 +851,30 @@ fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path) -> Result<()> {
                     }
                 }
             }
+            let rel_slash = stripped.to_string_lossy().replace('\\', "/");
             let out_path = tmp_dir.join(&stripped);
             let entry_type = entry.header().entry_type();
             if entry_type.is_dir() {
                 fs::create_dir_all(&out_path)?;
             } else if entry_type.is_symlink() {
-                if let Some(p) = out_path.parent() {
-                    fs::create_dir_all(p)?;
-                }
                 if let Some(link_name) = entry.link_name()? {
                     let target_str = link_name.to_string_lossy().into_owned();
-                    create_runtime_symlink(&out_path, &target_str)?;
+                    #[cfg(unix)]
+                    {
+                        if let Some(p) = out_path.parent() {
+                            fs::create_dir_all(p)?;
+                        }
+                        create_runtime_symlink(&out_path, &target_str)?;
+                    }
+                    #[cfg(not(unix))]
+                    if record_unix_sidecars {
+                        symlinks.insert(rel_slash, target_str.replace('\\', "/"));
+                    } else {
+                        if let Some(p) = out_path.parent() {
+                            fs::create_dir_all(p)?;
+                        }
+                        create_runtime_symlink(&out_path, &target_str)?;
+                    }
                 }
             } else if entry_type.is_file() {
                 if let Some(p) = out_path.parent() {
@@ -624,12 +883,27 @@ fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path) -> Result<()> {
                 let mut out_file = File::create(&out_path)?;
                 io::copy(&mut entry, &mut out_file)?;
                 drop(out_file);
-                #[cfg(unix)]
                 if let Ok(mode) = entry.header().mode() {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
+                    }
+                    if record_unix_sidecars && (mode & 0o111) != 0 {
+                        exec_modes.insert(rel_slash);
+                    }
                 }
             }
+        }
+        if record_unix_sidecars {
+            fs::write(
+                tmp_dir.join(SYMLINKS_SIDECAR),
+                serde_json::to_vec(&symlinks)?,
+            )?;
+            fs::write(
+                tmp_dir.join(MODES_SIDECAR),
+                serde_json::to_vec(&exec_modes)?,
+            )?;
         }
         fs::write(tmp_dir.join(".ready"), b"ok")?;
         Ok(())
@@ -640,9 +914,14 @@ fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path) -> Result<()> {
         return Err(err);
     }
 
+    if dest_dir.exists() && needs_unix_sidecars(target) && !runtime_has_unix_sidecars(dest_dir) {
+        let _ = fs::remove_dir_all(dest_dir);
+    }
     if let Err(err) = fs::rename(&tmp_dir, dest_dir) {
         let _ = fs::remove_dir_all(&tmp_dir);
-        if dest_dir.join(".ready").is_file() {
+        if dest_dir.join(".ready").is_file()
+            && (!needs_unix_sidecars(target) || runtime_has_unix_sidecars(dest_dir))
+        {
             return Ok(());
         }
         return Err(err.into());
@@ -678,7 +957,7 @@ pub fn should_trim_runtime_path(rel_slash: &str) -> bool {
 
 /// Same as [`should_trim_runtime_path`], optionally retaining Tcl/Tk libraries and `tkinter/`.
 pub fn should_trim_runtime_path_opts(rel_slash: &str, keep_tkinter: bool) -> bool {
-    if rel_slash == ".ready" {
+    if matches!(rel_slash, ".ready" | SYMLINKS_SIDECAR | MODES_SIDECAR) {
         return true;
     }
     let lower = rel_slash.to_ascii_lowercase();
@@ -1076,11 +1355,31 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Read recorded tar symlinks from `.symlinks.json` (present on cross-extracted Unix runtimes on Windows).
+pub fn read_runtime_symlinks(runtime: &ResolvedRuntime) -> BTreeMap<String, String> {
+    let path = runtime.root_dir.join(SYMLINKS_SIDECAR);
+    let Ok(bytes) = fs::read(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Read recorded POSIX executable paths from `.modes.json` (present on cross-extracted Unix runtimes on Windows).
+pub fn read_runtime_modes(runtime: &ResolvedRuntime) -> Option<HashSet<String>> {
+    let path = runtime.root_dir.join(MODES_SIDECAR);
+    let bytes = fs::read(path).ok()?;
+    let list: Vec<String> = serde_json::from_slice(&bytes).ok()?;
+    Some(list.into_iter().collect())
+}
+
 /// Collect trimmed runtime files for Level 2 embedded mode (no `python.exe`, no `python3XX.zip`).
 pub fn collect_runtime_entries_embedded(
     runtime: &ResolvedRuntime,
     trim: RuntimeTrimOptions,
 ) -> Result<Vec<InputEntry>> {
+    let symlinks = read_runtime_symlinks(runtime);
+    let modes = read_runtime_modes(runtime);
+    let mut seen_paths = HashSet::new();
     let mut entries = Vec::new();
     for entry_res in WalkDir::new(&runtime.root_dir).follow_links(false) {
         let entry = entry_res.map_err(io::Error::other)?;
@@ -1102,6 +1401,7 @@ pub fn collect_runtime_entries_embedded(
         }
         if ft.is_symlink() {
             let link_target = fs::read_link(path)?.to_string_lossy().replace('\\', "/");
+            seen_paths.insert(rel.clone());
             entries.push(InputEntry {
                 path: rel,
                 kind: EntryKind::Runtime,
@@ -1114,13 +1414,32 @@ pub fn collect_runtime_entries_embedded(
             });
             continue;
         }
-        let exec = is_executable_file(path, &rel);
+        if symlinks.contains_key(&rel) {
+            continue;
+        }
+        let exec = is_executable_file(path, &rel, &runtime.target, modes.as_ref());
+        seen_paths.insert(rel.clone());
         entries.push(InputEntry {
             path: rel,
             kind: EntryKind::Runtime,
             codec_hint: Codec::Zstd,
             source: InputSource::File(path.to_path_buf()),
             executable: exec,
+            module_name: None,
+            is_package: false,
+            rel_py_path: None,
+        });
+    }
+    for (rel, link_target) in symlinks {
+        if should_trim_runtime_path_embedded(&rel, trim) || seen_paths.contains(&rel) {
+            continue;
+        }
+        entries.push(InputEntry {
+            path: rel,
+            kind: EntryKind::Runtime,
+            codec_hint: Codec::Raw,
+            source: InputSource::Symlink(link_target),
+            executable: false,
             module_name: None,
             is_package: false,
             rel_py_path: None,
@@ -1136,6 +1455,7 @@ pub fn copy_runtime_embedded(
     dest_dir: &Path,
     trim: RuntimeTrimOptions,
 ) -> Result<()> {
+    let modes = read_runtime_modes(runtime);
     fs::create_dir_all(dest_dir)?;
     for entry_res in WalkDir::new(&runtime.root_dir).follow_links(false) {
         let entry = entry_res.map_err(io::Error::other)?;
@@ -1168,11 +1488,12 @@ pub fn copy_runtime_embedded(
             }
             fs::copy(path, &out_path)?;
             #[cfg(unix)]
-            if is_executable_file(path, &rel) {
+            if is_executable_file(path, &rel, &runtime.target, modes.as_ref()) {
                 let _ = fast_onepack_archive::set_executable_bit(&out_path);
             }
         }
     }
+    let _ = &modes;
     Ok(())
 }
 
@@ -1225,21 +1546,38 @@ pub fn cached_runtime_stats() -> HashMap<String, u64> {
     stats
 }
 
-#[cfg(unix)]
-fn is_executable_file(path: &Path, rel_slash: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    if rel_slash.starts_with("bin/") {
-        return true;
+fn is_executable_file(
+    path: &Path,
+    rel_slash: &str,
+    target: &str,
+    modes: Option<&HashSet<String>>,
+) -> bool {
+    if is_windows_target(target) {
+        let lower = rel_slash.to_ascii_lowercase();
+        return lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".pyd");
     }
-    fs::metadata(path)
-        .map(|m| (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(_path: &Path, rel_slash: &str) -> bool {
-    let lower = rel_slash.to_ascii_lowercase();
-    lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".pyd")
+    if let Some(modes_set) = modes {
+        return modes_set.contains(rel_slash);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if rel_slash.starts_with("bin/") {
+            return true;
+        }
+        fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        let lower = rel_slash.to_ascii_lowercase();
+        lower.starts_with("bin/")
+            || lower.ends_with(".so")
+            || lower.contains(".so.")
+            || lower.ends_with(".dylib")
+    }
 }
 
 #[cfg(test)]
@@ -1855,5 +2193,244 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn symlinks_and_modes_sidecars_round_trip_and_are_skipped_from_entries() {
+        let tmp =
+            std::env::temp_dir().join(format!("fast-onepack-rt-sidecar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        let real_so = tmp.join("lib/libpython3.12.so.1.0");
+        fs::write(&real_so, b"elf-so-bytes").unwrap();
+        let non_exec = tmp.join("lib/data.txt");
+        fs::write(&non_exec, b"hello").unwrap();
+
+        let symlinks = BTreeMap::from([(
+            "lib/libpython3.12.so".to_string(),
+            "libpython3.12.so.1.0".to_string(),
+        )]);
+        let modes = BTreeSet::from(["lib/libpython3.12.so.1.0".to_string()]);
+        fs::write(
+            tmp.join(SYMLINKS_SIDECAR),
+            serde_json::to_vec(&symlinks).unwrap(),
+        )
+        .unwrap();
+        fs::write(tmp.join(MODES_SIDECAR), serde_json::to_vec(&modes).unwrap()).unwrap();
+
+        let rt = ResolvedRuntime {
+            python_version: "3.12.16".into(),
+            release_tag: "20261215".into(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            root_dir: tmp.clone(),
+            python_rel_exe: "bin/python3".into(),
+        };
+        let entries = collect_runtime_entries_embedded(&rt, RuntimeTrimOptions::default()).unwrap();
+        let by_path: BTreeMap<&str, &InputEntry> =
+            entries.iter().map(|e| (e.path.as_str(), e)).collect();
+
+        assert!(!by_path.contains_key(SYMLINKS_SIDECAR));
+        assert!(!by_path.contains_key(MODES_SIDECAR));
+        let link_entry = by_path.get("lib/libpython3.12.so").unwrap();
+        assert!(matches!(
+            &link_entry.source,
+            InputSource::Symlink(t) if t == "libpython3.12.so.1.0"
+        ));
+        assert!(!link_entry.executable);
+        assert!(by_path.get("lib/libpython3.12.so.1.0").unwrap().executable);
+        assert!(!by_path.get("lib/data.txt").unwrap().executable);
+
+        // Verify tar extraction writes sidecars on non-Unix when symlink precedes its target.
+        let tar_path = tmp.join("sample.tar.gz");
+        {
+            let f = File::create(&tar_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            link_hdr.set_cksum();
+            builder
+                .append_link(
+                    &mut link_hdr,
+                    "python/lib/libpython3.12.so",
+                    "libpython3.12.so.1.0",
+                )
+                .unwrap();
+
+            let data = b"elf-real-so";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(data.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "python/lib/libpython3.12.so.1.0", &data[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let extracted = tmp.join("extracted");
+        extract_pbs_tarball(&tar_path, &extracted, "x86_64-unknown-linux-gnu").unwrap();
+        let rt_ext = ResolvedRuntime {
+            root_dir: extracted.clone(),
+            ..rt
+        };
+        let ext_entries =
+            collect_runtime_entries_embedded(&rt_ext, RuntimeTrimOptions::default()).unwrap();
+        let ext_link = ext_entries
+            .iter()
+            .find(|e| e.path == "lib/libpython3.12.so")
+            .unwrap();
+        assert!(matches!(
+            &ext_link.source,
+            InputSource::Symlink(t) if t == "libpython3.12.so.1.0"
+        ));
+        let ext_so = ext_entries
+            .iter()
+            .find(|e| e.path == "lib/libpython3.12.so.1.0")
+            .unwrap();
+        assert!(ext_so.executable);
+        if needs_unix_sidecars("x86_64-unknown-linux-gnu") {
+            assert!(!extracted.join("lib/libpython3.12.so").exists());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_executable_file_is_target_aware() {
+        let dummy = Path::new("nonexistent");
+        assert!(is_executable_file(
+            dummy,
+            "python312.dll",
+            "x86_64-pc-windows-msvc",
+            None
+        ));
+        assert!(is_executable_file(
+            dummy,
+            "DLLs/_ssl.pyd",
+            "x86_64-pc-windows-msvc",
+            None
+        ));
+        assert!(!is_executable_file(
+            dummy,
+            "lib/libpython3.12.so.1.0",
+            "x86_64-pc-windows-msvc",
+            None
+        ));
+
+        let modes = HashSet::from(["bin/tool".to_string(), "lib/libfoo.so.1".to_string()]);
+        assert!(is_executable_file(
+            dummy,
+            "bin/tool",
+            "x86_64-unknown-linux-gnu",
+            Some(&modes)
+        ));
+        assert!(is_executable_file(
+            dummy,
+            "lib/libfoo.so.1",
+            "x86_64-unknown-linux-gnu",
+            Some(&modes)
+        ));
+        assert!(!is_executable_file(
+            dummy,
+            "lib/libbar.so",
+            "x86_64-unknown-linux-gnu",
+            Some(&modes)
+        ));
+        #[cfg(not(unix))]
+        {
+            assert!(is_executable_file(
+                dummy,
+                "bin/python3",
+                "x86_64-unknown-linux-gnu",
+                None
+            ));
+            assert!(is_executable_file(
+                dummy,
+                "lib/libpython3.12.so.1.0",
+                "x86_64-unknown-linux-gnu",
+                None
+            ));
+            assert!(is_executable_file(
+                dummy,
+                "lib/libpython3.12.dylib",
+                "aarch64-apple-darwin",
+                None
+            ));
+            assert!(!is_executable_file(
+                dummy,
+                "lib/data.txt",
+                "x86_64-unknown-linux-gnu",
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_sha256sums_and_verify_sha256_file_work_strictly() {
+        let sum = "9b69129d1c3345982ee013c2320dfcab6cbb0b5d705888768a57b5945fb40f12";
+        let text = format!(
+            "# comment\n{sum}  *fast-onepack-x86_64-unknown-linux-gnu.tar.gz\n0000  bad.tar.gz\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "fast-onepack-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some(sum)
+        );
+        assert_eq!(parse_sha256sums(&text, "bad.tar.gz"), None);
+        assert_eq!(parse_sha256sums(&text, "missing.tar.gz"), None);
+
+        let tmp = std::env::temp_dir().join(format!("fast-onepack-rt-sha-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("payload.bin");
+        fs::write(&file, b"hello world").unwrap();
+        let good_sum = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+        assert!(verify_sha256_file(&file, "payload.bin", good_sum).is_ok());
+        assert!(file.is_file());
+
+        let bad_sum = "0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(matches!(
+            verify_sha256_file(&file, "payload.bin", bad_sum),
+            Err(RuntimeError::ChecksumMismatch { .. })
+        ));
+        assert!(!file.exists(), "mismatched file must be removed");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_stub_zip_and_tar_gz_extract_only_stubs() {
+        let tmp = std::env::temp_dir().join(format!("fast-onepack-rt-stub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let zip_path = tmp.join("win.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("fast-onepack.exe", opts).unwrap();
+            zw.write_all(b"cli").unwrap();
+            zw.start_file("fast-onepack-stub.exe", opts).unwrap();
+            zw.write_all(b"stub-console").unwrap();
+            zw.start_file("fast-onepack-stubw.exe", opts).unwrap();
+            zw.write_all(b"stub-gui").unwrap();
+            zw.finish().unwrap();
+        }
+        let win_out = tmp.join("win-out");
+        extract_stub_archive(&zip_path, &win_out, "x86_64-pc-windows-msvc").unwrap();
+        assert!(win_out.join(".ready").is_file());
+        assert_eq!(
+            fs::read(win_out.join("fast-onepack-stub.exe")).unwrap(),
+            b"stub-console"
+        );
+        assert_eq!(
+            fs::read(win_out.join("fast-onepack-stubw.exe")).unwrap(),
+            b"stub-gui"
+        );
+        assert!(!win_out.join("fast-onepack.exe").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,4 +1,5 @@
 name = "pywin32"
+target_os = ["windows"]
 triggers = [
     "docker",
     "win32api",

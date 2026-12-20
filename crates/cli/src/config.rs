@@ -13,6 +13,11 @@ pub(crate) const DEFAULT_HOST: &str = "127.0.0.1";
 pub(crate) const DEFAULT_PORT: u16 = 8000;
 pub(crate) const DEFAULT_WORKERS: u16 = 1;
 pub(crate) const SMALL_ZSTD_LEVEL: i32 = 19;
+pub(crate) const DEFAULT_MANYLINUX: &str = "2_28";
+
+pub(crate) fn default_stub_version() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
 
 const PROJECT_CONFIG_FILE: &str = "fast-onepack.toml";
 const PYPROJECT_FILE: &str = "pyproject.toml";
@@ -78,6 +83,12 @@ pub(crate) struct BuildConfig {
     pub entry: Option<String>,
     pub entry_kind: Option<ConfigEntryKind>,
     pub venv: Option<PathBuf>,
+    #[serde(alias = "requirement")]
+    pub requirements: Option<Vec<PathBuf>>,
+    #[serde(alias = "dep")]
+    pub dependencies: Option<Vec<String>>,
+    pub index_url: Option<String>,
+    pub manylinux: Option<String>,
     #[serde(alias = "site_dir")]
     pub extra_site_dirs: Option<Vec<PathBuf>>,
     #[serde(alias = "src")]
@@ -91,6 +102,8 @@ pub(crate) struct BuildConfig {
     pub runtime_tarball: Option<PathBuf>,
     pub skip_checksum: Option<bool>,
     pub stub_path: Option<PathBuf>,
+    pub stub_version: Option<String>,
+    pub tar_gz: Option<bool>,
     #[serde(alias = "hidden_import")]
     pub hidden_imports: Option<Vec<String>>,
     #[serde(alias = "include_package")]
@@ -151,6 +164,10 @@ pub(crate) struct ResolvedBuildArgs {
     pub entry: Option<String>,
     pub entry_kind: Option<CliEntryKind>,
     pub venv: Option<PathBuf>,
+    pub requirements: Vec<PathBuf>,
+    pub dependencies: Vec<String>,
+    pub index_url: Option<String>,
+    pub manylinux: String,
     pub extra_site_dirs: Vec<PathBuf>,
     pub extra_src_dirs: Vec<PathBuf>,
     pub mode: CliMode,
@@ -162,6 +179,8 @@ pub(crate) struct ResolvedBuildArgs {
     pub runtime_tarball: Option<PathBuf>,
     pub skip_checksum: bool,
     pub stub_path: Option<PathBuf>,
+    pub stub_version: String,
+    pub tar_gz: bool,
     pub hidden_imports: Vec<String>,
     pub include_packages: Vec<String>,
     pub exclude_modules: Vec<String>,
@@ -200,6 +219,13 @@ impl BuildConfig {
         if self.windowed == Some(true) && self.console == Some(true) {
             bail!("{label}: `windowed` and `console` cannot both be true");
         }
+        let has_req = self.requirements.as_ref().is_some_and(|v| !v.is_empty());
+        let has_dep = self.dependencies.as_ref().is_some_and(|v| !v.is_empty());
+        if self.venv.is_some() && (has_req || has_dep) {
+            bail!(
+                "{label}: `venv` cannot be combined with `requirements` or `dependencies` (choose either --venv or --requirements/--dep)"
+            );
+        }
         Ok(())
     }
 
@@ -209,6 +235,11 @@ impl BuildConfig {
         }
         if let Some(p) = &mut self.venv {
             *p = resolve_path(base_dir, p);
+        }
+        if let Some(list) = &mut self.requirements {
+            for p in list {
+                *p = resolve_path(base_dir, p);
+            }
         }
         if let Some(list) = &mut self.extra_site_dirs {
             for p in list {
@@ -267,6 +298,10 @@ impl BuildConfig {
             entry,
             entry_kind,
             venv,
+            requirements,
+            dependencies,
+            index_url,
+            manylinux,
             extra_site_dirs,
             extra_src_dirs,
             mode,
@@ -278,6 +313,8 @@ impl BuildConfig {
             runtime_tarball,
             skip_checksum,
             stub_path,
+            stub_version,
+            tar_gz,
             hidden_imports,
             include_packages,
             exclude_modules,
@@ -334,6 +371,10 @@ impl BuildConfig {
             entry: cli.entry,
             entry_kind: cli.entry_kind.map(Into::into),
             venv: cli.venv,
+            requirements: non_empty_paths(cli.requirements),
+            dependencies: non_empty_strings(cli.dependencies),
+            index_url: cli.index_url,
+            manylinux: cli.manylinux,
             extra_site_dirs: non_empty_paths(cli.extra_site_dirs),
             extra_src_dirs: non_empty_paths(cli.extra_src_dirs),
             mode: cli.mode.map(Into::into),
@@ -345,6 +386,8 @@ impl BuildConfig {
             runtime_tarball: cli.runtime_tarball,
             skip_checksum: true_only(cli.skip_checksum),
             stub_path: cli.stub_path,
+            stub_version: cli.stub_version,
+            tar_gz: true_only(cli.tar_gz),
             hidden_imports: non_empty_strings(cli.hidden_imports),
             include_packages: non_empty_strings(cli.include_packages),
             exclude_modules: non_empty_strings(cli.exclude_modules),
@@ -383,6 +426,13 @@ impl BuildConfig {
         let entry_file = self.entry_file.context(
             "missing entry_file: pass <ENTRY_FILE> on the command line or set `entry_file` in fast-onepack.toml / [tool.fast-onepack]",
         )?;
+        let requirements = self.requirements.unwrap_or_default();
+        let dependencies = self.dependencies.unwrap_or_default();
+        if self.venv.is_some() && (!requirements.is_empty() || !dependencies.is_empty()) {
+            bail!(
+                "--venv cannot be combined with --requirements or --dep (choose either an existing --venv or uv wheel staging)"
+            );
+        }
         let small = self.small.unwrap_or(false);
         let zstd_level = self.zstd_level.unwrap_or(if small {
             SMALL_ZSTD_LEVEL
@@ -394,6 +444,12 @@ impl BuildConfig {
             entry: self.entry,
             entry_kind: self.entry_kind.map(Into::into),
             venv: self.venv,
+            requirements,
+            dependencies,
+            index_url: self.index_url,
+            manylinux: self
+                .manylinux
+                .unwrap_or_else(|| DEFAULT_MANYLINUX.to_string()),
             extra_site_dirs: self.extra_site_dirs.unwrap_or_default(),
             extra_src_dirs: self.extra_src_dirs.unwrap_or_default(),
             mode: self.mode.map(Into::into).unwrap_or(CliMode::Onefile),
@@ -407,6 +463,8 @@ impl BuildConfig {
             runtime_tarball: self.runtime_tarball,
             skip_checksum: self.skip_checksum.unwrap_or(false),
             stub_path: self.stub_path,
+            stub_version: self.stub_version.unwrap_or_else(default_stub_version),
+            tar_gz: self.tar_gz.unwrap_or(false),
             hidden_imports: self.hidden_imports.unwrap_or_default(),
             include_packages: self.include_packages.unwrap_or_default(),
             exclude_modules: self.exclude_modules.unwrap_or_default(),
@@ -1147,5 +1205,106 @@ hidden_imports = ["cfg_mod"]
         let _ = fs::remove_dir_all(&empty);
         let _ = fs::remove_dir_all(&root_cfg);
         let _ = fs::remove_dir_all(&root_override);
+    }
+
+    #[test]
+    fn xplat_fields_merge_resolve_paths_and_reject_venv_conflict() {
+        let root = temp_dir("xplat-cfg");
+        let cfg_path = root.join("fast-onepack.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+entry_file = "app.py"
+requirements = ["reqs/base.txt", "pyproject.toml"]
+dependencies = ["fastapi", "uvicorn"]
+index_url = "https://pypi.example/simple"
+manylinux = "2_17"
+stub_version = "v0.4.1"
+tar_gz = true
+"#,
+        )
+        .unwrap();
+
+        let (cfg_res, _) = resolve_build_args(parse_build(&[]), &root).unwrap();
+        assert_eq!(
+            cfg_res.requirements,
+            vec![root.join("reqs/base.txt"), root.join("pyproject.toml")]
+        );
+        assert_eq!(cfg_res.dependencies, vec!["fastapi", "uvicorn"]);
+        assert_eq!(
+            cfg_res.index_url.as_deref(),
+            Some("https://pypi.example/simple")
+        );
+        assert_eq!(cfg_res.manylinux, "2_17");
+        assert_eq!(cfg_res.stub_version, "v0.4.1");
+        assert!(cfg_res.tar_gz);
+
+        // CLI alias `--stub` and defaults check.
+        let empty = temp_dir("xplat-cli");
+        let (cli_res, _) = resolve_build_args(
+            parse_build(&[
+                "app.py",
+                "-r",
+                "req.txt",
+                "--dep",
+                "orjson",
+                "--stub",
+                "custom-stub",
+                "--tar-gz",
+            ]),
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(cli_res.requirements, vec![PathBuf::from("req.txt")]);
+        assert_eq!(cli_res.dependencies, vec!["orjson"]);
+        assert_eq!(cli_res.stub_path, Some(PathBuf::from("custom-stub")));
+        assert_eq!(cli_res.manylinux, DEFAULT_MANYLINUX);
+        assert_eq!(cli_res.stub_version, default_stub_version());
+        assert!(cli_res.tar_gz);
+
+        // Reject --venv combined with --dep or -r on CLI.
+        assert!(
+            resolve_build_args(
+                parse_build(&["app.py", "--venv", ".venv", "--dep", "fastapi"]),
+                &empty
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_build_args(
+                parse_build(&["app.py", "--venv", ".venv", "-r", "requirements.txt"]),
+                &empty
+            )
+            .is_err()
+        );
+
+        // Reject venv from config merged with --dep from CLI.
+        let venv_cfg = root.join("venv.toml");
+        fs::write(&venv_cfg, "entry_file = \"app.py\"\nvenv = \".venv\"\n").unwrap();
+        assert!(
+            resolve_build_args(
+                parse_build(&["--config", venv_cfg.to_str().unwrap(), "--dep", "fastapi"]),
+                &root
+            )
+            .is_err()
+        );
+
+        // Reject venv + requirements in the same TOML table.
+        let both_cfg = root.join("both.toml");
+        fs::write(
+            &both_cfg,
+            "entry_file = \"app.py\"\nvenv = \".venv\"\nrequirements = [\"requirements.txt\"]\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_build_args(
+                parse_build(&["--config", both_cfg.to_str().unwrap()]),
+                &root
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&empty);
     }
 }
