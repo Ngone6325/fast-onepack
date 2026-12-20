@@ -9,7 +9,7 @@
 - **零 Python→C 编译后端**：跳过 `gcc`/`cl.exe`/LTO 慢编译，聚焦极速静态分析、依赖收集与并行打包。
 - **双启动器支持（控制台 + Windows GUI 无黑窗）**：
   - `fast-onepack-stub`（控制台子系统）与 `fast-onepack-stubw.exe`（Windows `windows_subsystem = "windows"`，通过 `--windowed` 启用，无控制台弹窗，分离模式下自动兜底空 `stdout`/`stderr`）；
-  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`）；`3.14+`（含无 GIL）采用不透明 PEP 741 `PyInitConfig` 初始化，`3.10`–`3.13` 采用 `PyPreConfig`/`PyConfig`，完全移除 7 个已弃用全局初始化 API（`Py_SetProgramName`、`Py_SetPythonHome`、`PySys_SetArgvEx`、`Py_UTF8Mode`、`Py_NoSiteFlag`、`Py_NoUserSiteDirectory`、`Py_UnbufferedStdioFlag`），并由 Windows / Linux x64 / Linux ARM64 / macOS ARM64 **22 项** CI 矩阵（含 `smoke-py-versions` 与 `cross-pack-build`/`cross-pack-run` Windows → Linux x64 交叉打包运行验证）覆盖；任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
+  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`）；`3.14+`（含无 GIL）采用不透明 PEP 741 `PyInitConfig` 初始化，`3.10`–`3.13` 采用 `PyPreConfig`/`PyConfig`，完全移除 7 个已弃用全局初始化 API（`Py_SetProgramName`、`Py_SetPythonHome`、`PySys_SetArgvEx`、`Py_UTF8Mode`、`Py_NoSiteFlag`、`Py_NoUserSiteDirectory`、`Py_UnbufferedStdioFlag`），并由 **23 项** CI 矩阵（`rust` 含 `windows-11-arm`、`smoke` 含 macOS Python `3.11`–`3.13` Tkinter `.app` 冒烟测试、`smoke-py-versions`、`cross-pack-build`/`cross-pack-run` Windows → Linux x64）与 **109** 个 Rust 单元测试覆盖（`release.yml` 覆盖 Windows x64 / Windows ARM64 `aarch64-pc-windows-msvc` / Linux x64 / Linux ARM64 / macOS ARM64 / macOS x64 共 6 个目标）；任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
 - **零 `python3XX.zip`、零 `sitecustomize`、业务与标准库零 `.py`/`.pyc` 落盘**：
   - 所有标准库、依赖及业务 `.pyc` 字节码统一以 **`zstd`** 压缩保存在 `FOPK` 归档内，且 `FOPK` 清单 JSON 本身采用 `zstd` 压缩（`FOPK\x01\x01\x00\x00`，向后兼容旧版未压缩 `FOPK\x01\x00\x00\x00`，实测清单体积缩小 **86.2%–89.7%**）；
   - 启动前从 `FOPK` 解压 `encodings*` 注入 `PyImport_FrozenModules` 完成解释器冷启，并通过 `PyInitConfig_AddModule`（`3.14+`）/ `PyImport_AppendInittab`（`3.10`–`3.13`）注册纯 Rust 内置模块 `_fast_onepack` 在内存中直接解压加载（支持 PEP 420 命名空间包与混合 `.pyd`/`.so` 包）。启动路径不再预导入 `json` 或往返序列化完整清单（通过 `_fast_onepack.entry_info()` 直接读取入口元数据），复用单个 `zstd` `Decompressor`，并在 Windows 上基于清单 `.dll` 条目直接注册 `add_dll_directory`（替代每次热启 `os.walk(site/)`）。
@@ -27,7 +27,11 @@
   - `--icon <PATH>`：Windows 写入 PE `.ico` 资源（`RT_ICON` / `RT_GROUP_ICON`），macOS `.app` 拷入 `.icns`；
   - `--splash <PATH>`：Windows 原生启动闪屏（`.bmp`/`.png`/`.jpg`，内置 Win32 + GDI+ 零额外依赖；业务就绪后可调用 `_fast_onepack.close_splash()` 关闭，退出自动关闭，自动跳过 `--multiprocessing-fork` 子进程）；
   - `--file-version` / `--product-version` / `--file-description` / `--company-name` / `--product-name` / `--copyright`：写入 Windows `VS_VERSIONINFO` 文件属性详细信息；
-  - `--macos-bundle` / `--bundle-id`：生成 macOS `.app` bundle（macOS 目标配合 `--windowed` 时自动启用）；
+  - `--uac-admin` / `--dpi-aware <per-monitor-v2|system|unaware>`：在追加 `FOPK` 前写入 Windows `RT_MANIFEST`（类型 `24`、ID `1`），配置 `requireAdministrator` / `asInvoker` 与 `dpiAware` / `dpiAwareness`；
+  - `--sign-pfx <PATH>` / `--sign-thumbprint <SHA1>` / `--sign-timestamp <URL>` / `--sign-password-env <NAME>` / `--signtool <PATH>`：调用 `signtool.exe` 为 Windows 产物执行 Authenticode 签名（`/fd sha256`、可选 RFC 3161 `/tr` + `/td sha256`，PFX 密码仅从环境变量读取，默认 `FAST_ONEPACK_PFX_PASSWORD` 并在错误输出中脱敏；需 Windows 宿主）；`FOPK` 读取器支持跳过 PE32/PE32+ 尾部 `WIN_CERTIFICATE` 签名块（兼容 `0..=7` 字节零填充），签名后仍可直接读取并启动；
+  - `--deb` / `--desktop-categories` / `--desktop-comment` / `--deb-maintainer` / `--deb-depends`：纯 Rust 跨平台生成 Linux Debian `.deb` 安装包（GNU `ar` + `control.tar.gz` + `data.tar.gz`，可在 Windows/macOS 直接跨平台输出，保留 `0755`/`0644` 权限、`onedir` `/opt/<pkg>/` + `/usr/bin/<pkg>` 符号链接，并支持可选 `.desktop` 启动项与 PNG 图标）；
+  - `--macos-bundle` / `--bundle-id`：生成 macOS `.app` bundle（macOS 目标配合 `--windowed` 时自动启用，已由 CI `macos-latest` Python `3.11`–`3.13` Tkinter `.app` 冒烟测试验证）；
+  - `--codesign <ID>` / `--entitlements <PATH>` / `--notarize-profile <NAME>` / `--dmg`：在 macOS 宿主上对 `.app` 执行签名、公证/装订（`xcrun notarytool` + `stapler`）及压缩 UDZO `.dmg` 打包（`--codesign` 需搭配 `--mode onedir --macos-bundle`，拒绝原始 `onefile` Mach-O 叠加产物；非 ad-hoc 身份自动附加 `--options runtime`）；
   - `--keep-all-stdlib`：关闭标准库 `.pyc` 与可选原生/GUI 库（`OpenSSL`/`unicodedata`/`_decimal`/`_lzma`/`_bz2`/`_ctypes`/`sqlite3`/`xml`/`tkinter`/`tix8.4.3`）按需裁剪；
   - `--keep-tix`：在使用 `tkinter` 时保留 `tcl/tix8.4.3` 组件（默认剔除，消除 Tkinter `onedir` 最后 1 个残留 `WmDefault.py`）；
   - `--no-virtual-data`（配置 `virtual_data = false`）：关闭默认的内存虚拟数据打包，将 `*.dist-info/` 与 `tzdata/` 改回落盘提取；
@@ -47,7 +51,7 @@
 
 - **无 GIL（`3.14t`/`3.15t`）wheel 注意**：`uv` 不接受 `--python-version 3.14t`，`fast-onepack` 会自动解析匹配 ABI 的宿主无 GIL 解释器（依次检查 `--venv`、本地缓存宿主 PBS、`uv python find --no-project`、自动拉取宿主 PBS）并直接传入 `--python <compiler_python>`。
 - **Unix 符号链接与权限侧车**：在非 Unix 宿主解压 Unix PBS 时记录 `.symlinks.json` / `.modes.json` 侧车（不会打入 `FOPK`），配合 `--tar-gz` 完整保留权限与符号链接。
-- **按目标 OS 过滤分析**：规则支持 `target_os`（如 `rules/pywin32.toml` 设为 `["windows"]`），`.pth` 去重遵循目标平台大小写规则，无扩展名 ELF/Mach-O 辅助程序通过文件头识别，原生依赖检查会剥离 `@rpath/` / `@loader_path/` / `@executable_path/` 前缀；跨目标构建时自动跳过 `--verify` 并给出告警。
+- **按目标 OS 过滤分析与 Windows ARM64**：支持 Windows ARM64（`aarch64-pc-windows-msvc`，已加入 `ci.yml` `rust` 与 `release.yml`）；规则支持 `target_os`（如 `rules/pywin32.toml` 设为 `["windows"]`），`.pth` 去重遵循目标平台大小写规则，无扩展名 ELF/Mach-O 辅助程序通过文件头识别，原生依赖检查会剥离 `@rpath/` / `@loader_path/` / `@executable_path/` 前缀；跨目标构建时自动跳过 `--verify` 并给出告警。
 
 实测（Windows 11 x64 宿主，`examples/fastapi_demo/app.py`）：
 
