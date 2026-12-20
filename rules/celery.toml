@@ -1,0 +1,15 @@
+name = "celery"
+triggers = ["celery"]
+# `celery`/`kombu` resolve submodules lazily via `symbol_by_name` / `all_by_module`;
+# do not force broker client libraries such as `redis` or `pymongo`.
+include_packages = ["celery", "kombu", "billiard", "amqp", "vine"]
+include_dist_info = [
+    "celery",
+    "kombu",
+    "billiard",
+    "amqp",
+    "vine",
+    "click-didyoumean",
+    "click-repl",
+    "click-plugins",
+]

@@ -1,0 +1,6 @@
+name = "lxml"
+triggers = ["lxml"]
+# Keep `lxml/isoschematron/resources/` (.rng/.xsl) intact for ISO Schematron validation.
+include_packages = ["lxml"]
+include_dist_info = ["lxml"]
+exclude_asset_prefixes = ["lxml/includes/"]

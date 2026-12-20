@@ -1,0 +1,7 @@
+name = "pymupdf"
+triggers = ["pymupdf", "fitz"]
+# `fitz` is a compatibility shim re-exporting `pymupdf`; do not force optional
+# `onnxruntime`/`pymupdf4llm` imports.
+include_packages = ["pymupdf", "fitz"]
+include_dist_info = ["pymupdf"]
+exclude_asset_prefixes = ["pymupdf/mupdf-devel/"]

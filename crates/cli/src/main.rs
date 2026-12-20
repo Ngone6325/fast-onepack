@@ -27,6 +27,7 @@ use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 
 mod config;
+mod dx;
 mod linux_appimage;
 mod linux_deb;
 mod macos_bundle;
@@ -62,6 +63,33 @@ enum Commands {
     Cache {
         #[command(subcommand)]
         action: CacheAction,
+    },
+    /// Generate a commented `fast-onepack.toml` config file in the current or target directory.
+    Init {
+        /// Output config file path (or directory; writes `<dir>/fast-onepack.toml`).
+        #[arg(default_value = "fast-onepack.toml")]
+        path: PathBuf,
+        /// Override auto-detected Python entry file.
+        #[arg(long)]
+        entry: Option<PathBuf>,
+        /// Override auto-detected project name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Override auto-detected template kind (`script`, `asgi`, or `gui`).
+        #[arg(long, value_enum)]
+        kind: Option<dx::InitKind>,
+        /// Overwrite an existing config file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Diagnose local toolchain, cached runtimes/stubs, Python `.venv`, and platform packager readiness.
+    Doctor {
+        /// Emit structured JSON output instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
+        /// Target triple to validate (defaults to host platform).
+        #[arg(long)]
+        target: Option<String>,
     },
 }
 
@@ -343,6 +371,20 @@ fn main() -> Result<()> {
         Commands::Inspect { path } => cmd_inspect(&path),
         Commands::Runtime { action } => cmd_runtime(action),
         Commands::Cache { action } => cmd_cache(action),
+        Commands::Init {
+            path,
+            entry,
+            name,
+            kind,
+            force,
+        } => dx::cmd_init(&dx::InitOptions {
+            path,
+            entry,
+            name,
+            kind,
+            force,
+        }),
+        Commands::Doctor { json, target } => dx::cmd_doctor(json, target.as_deref()),
     }
 }
 
@@ -1444,7 +1486,7 @@ fn collect_present_dll_names(
 }
 
 #[cfg(windows)]
-fn windows_system32_dir() -> Option<PathBuf> {
+pub(crate) fn windows_system32_dir() -> Option<PathBuf> {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .map(PathBuf::from)
@@ -1454,7 +1496,7 @@ fn windows_system32_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn windows_system32_dir() -> Option<PathBuf> {
+pub(crate) fn windows_system32_dir() -> Option<PathBuf> {
     None
 }
 
@@ -2473,7 +2515,7 @@ fn detect_venv_python_version(venv_dir: &Path) -> Option<String> {
     probe_python_major_minor(&py)
 }
 
-fn find_venv_python_exe(venv_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_venv_python_exe(venv_dir: &Path) -> Option<PathBuf> {
     let candidates = [
         venv_dir.join("Scripts").join("python.exe"),
         venv_dir.join("bin").join("python3"),

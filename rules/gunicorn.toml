@@ -1,0 +1,13 @@
+name = "gunicorn"
+target_os = ["linux", "macos"]
+triggers = ["gunicorn"]
+# POSIX-only WSGI server; workers and app entrypoints are loaded via `importlib`.
+include_packages = ["gunicorn"]
+hidden_imports = [
+    "gunicorn.app.wsgiapp",
+    "gunicorn.workers.sync",
+    "gunicorn.workers.gthread",
+    "gunicorn.workers.gasgi",
+    "gunicorn.http.wsgi",
+]
+include_dist_info = ["gunicorn"]

@@ -176,6 +176,15 @@ fn is_windows_system_dll(name: &str) -> bool {
             | "netapi32.dll"
             | "winhttp.dll"
             | "winmm.dll"
+            | "setupapi.dll"
+            | "dxgi.dll"
+            | "pdh.dll"
+            | "powrprof.dll"
+            | "webservices.dll"
+            | "mscoree.dll"
+            | "wsock32.dll"
+            | "wininet.dll"
+            | "ncrypt.dll"
     )
 }
 
@@ -287,5 +296,27 @@ mod tests {
         for other in ["libopenblas.so.0", "libssl.so.3", "libz.so.1"] {
             assert!(!is_linux_system_so(other), "unexpected system SO: {other}");
         }
+    }
+
+    #[test]
+    fn is_windows_system_dll_matches_wave3a_system_dlls() {
+        for dll in [
+            "setupapi.dll",
+            "SETUPAPI.DLL",
+            "dxgi.dll",
+            "pdh.dll",
+            "powrprof.dll",
+            "webservices.dll",
+            "mscoree.dll",
+            "wsock32.dll",
+            "WSOCK32.dll",
+            "wininet.dll",
+            "WININET.dll",
+            "ncrypt.dll",
+        ] {
+            assert!(is_windows_system_dll(dll), "expected system DLL: {dll}");
+        }
+        assert!(!is_windows_system_dll("mupdfcpp64.dll"));
+        assert!(!is_windows_system_dll("vcomp140.dll"));
     }
 }

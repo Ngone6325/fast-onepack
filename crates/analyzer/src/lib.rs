@@ -1256,6 +1256,8 @@ fn is_non_runtime_package_asset(rel_slash: &str) -> bool {
         || lower.ends_with(".pxd")
         || lower.ends_with(".pyx")
         || lower.ends_with(".c")
+        || lower.ends_with(".map")
+        || lower.ends_with(".pdb")
     {
         return true;
     }
@@ -2703,7 +2705,100 @@ mod tests {
         assert!(is_non_runtime_package_asset("fastapi/PY.TYPED"));
         assert!(is_non_runtime_package_asset(".agents/notes.md"));
         assert!(is_non_runtime_package_asset("pkg/Foo.PXD"));
+        assert!(is_non_runtime_package_asset(
+            "pydeck/nbextension/static/index.js.map"
+        ));
+        assert!(is_non_runtime_package_asset("foo/bar.pdb"));
+        assert!(is_non_runtime_package_asset("foo/BAR.PDB"));
+        assert!(!is_non_runtime_package_asset("cffi/parse_c_type.h"));
+        assert!(!is_non_runtime_package_asset(
+            "lxml/isoschematron/resources/iso-schematron.xsl"
+        ));
         assert!(!is_non_runtime_package_asset("pkg/custom_worker.js"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave3a_tiktoken_source_asset_and_os_scoped_rules() {
+        let tmp = temp_dir("wave3a");
+        let app_dir = tmp.join("app_src");
+        let sp = tmp.join("site-packages");
+        for dir in [
+            "tiktoken",
+            "tiktoken_ext",
+            "lxml/includes",
+            "lxml/isoschematron/resources",
+            "webview",
+            "gunicorn",
+        ] {
+            fs::create_dir_all(sp.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(sp.join("tiktoken/__init__.py"), "").unwrap();
+        fs::write(
+            sp.join("tiktoken_ext/openai_public.py"),
+            "ENCODING_CONSTRUCTORS = {}\n",
+        )
+        .unwrap();
+        fs::write(sp.join("lxml/__init__.py"), "").unwrap();
+        fs::write(sp.join("lxml/includes/etree_defs.h"), "/* dev */\n").unwrap();
+        fs::write(
+            sp.join("lxml/isoschematron/resources/iso-schematron.xsl"),
+            "<xsl:stylesheet/>\n",
+        )
+        .unwrap();
+        fs::write(sp.join("webview/__init__.py"), "").unwrap();
+        fs::write(sp.join("gunicorn/__init__.py"), "").unwrap();
+
+        let entry = app_dir.join("app.py");
+        fs::write(
+            &entry,
+            "import tiktoken\nimport lxml\nimport webview\nimport gunicorn\n",
+        )
+        .unwrap();
+
+        let win = analyze_project(&AnalyzeRequest {
+            entry_file: entry.clone(),
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp.clone()],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+            target_os: Some("windows".into()),
+        })
+        .unwrap();
+        let win_assets: BTreeSet<&str> = win.assets.iter().map(|a| a.rel_path.as_str()).collect();
+        assert!(win_assets.contains("tiktoken_ext/openai_public.py"));
+        assert!(win_assets.contains("lxml/isoschematron/resources/iso-schematron.xsl"));
+        assert!(!win_assets.contains("lxml/includes/etree_defs.h"));
+        assert!(win.triggered_rules.iter().any(|r| r == "pywebview"));
+        assert!(win.triggered_rules.iter().any(|r| r == "pywebview_win"));
+        assert!(!win.triggered_rules.iter().any(|r| r == "gunicorn"));
+
+        let linux = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "app".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+            target_os: Some("linux".into()),
+        })
+        .unwrap();
+        assert!(linux.triggered_rules.iter().any(|r| r == "pywebview"));
+        assert!(!linux.triggered_rules.iter().any(|r| r == "pywebview_win"));
+        assert!(linux.triggered_rules.iter().any(|r| r == "gunicorn"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

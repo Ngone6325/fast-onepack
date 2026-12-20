@@ -1,0 +1,8 @@
+name = "tiktoken"
+triggers = ["tiktoken"]
+# `tiktoken_ext` is a PEP 420 namespace package scanned via `pkgutil.iter_modules`
+# on disk, so its `.py` files must also be preserved as raw source assets.
+include_packages = ["tiktoken", "tiktoken_ext"]
+hidden_imports = ["tiktoken_ext.openai_public"]
+include_source_assets = ["tiktoken_ext/"]
+include_dist_info = ["tiktoken", "regex"]

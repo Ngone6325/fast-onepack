@@ -1,0 +1,6 @@
+name = "pywebview"
+triggers = ["webview"]
+# `webview/util.py` loads `webview/js/**/*.js` and bundled assets from disk.
+include_packages = ["webview"]
+hidden_imports = ["bottle", "proxy_tools"]
+include_dist_info = ["pywebview", "bottle", "proxy-tools"]

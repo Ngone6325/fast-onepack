@@ -1,0 +1,5 @@
+name = "openpyxl"
+triggers = ["openpyxl"]
+# Pure-Python Excel reader/writer; do not force optional PIL/numpy/lxml imports.
+include_packages = ["openpyxl", "et_xmlfile"]
+include_dist_info = ["openpyxl", "et-xmlfile"]

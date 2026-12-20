@@ -1,0 +1,5 @@
+name = "tokenizers"
+triggers = ["tokenizers"]
+# Do not force optional `hf_xet`, `pyyaml`, or `httpx2` unless explicitly imported.
+include_packages = ["tokenizers"]
+include_dist_info = ["tokenizers", "huggingface-hub"]

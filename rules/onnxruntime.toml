@@ -1,0 +1,8 @@
+name = "onnxruntime"
+triggers = ["onnxruntime"]
+include_packages = ["onnxruntime"]
+include_dist_info = ["onnxruntime", "flatbuffers", "protobuf"]
+exclude_asset_prefixes = [
+    "onnxruntime/datasets/",
+    "onnxruntime/tools/",
+]

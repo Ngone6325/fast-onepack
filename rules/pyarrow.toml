@@ -1,0 +1,12 @@
+name = "pyarrow"
+triggers = ["pyarrow"]
+# PyArrow links MSVC runtime DLLs from sibling `pyarrow.libs/` (delvewheel).
+include_packages = ["pyarrow"]
+include_libs_dirs = ["pyarrow.libs"]
+include_dist_info = ["pyarrow"]
+exclude_modules = ["pyarrow.tests"]
+exclude_asset_prefixes = [
+    "pyarrow/include/",
+    "pyarrow/tests/",
+    "pyarrow/src/",
+]

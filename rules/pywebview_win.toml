@@ -1,0 +1,13 @@
+name = "pywebview_win"
+target_os = ["windows"]
+triggers = ["webview"]
+# Windows WebView2/WinForms backends are imported lazily inside `webview.start()`.
+include_packages = ["pythonnet", "clr_loader"]
+hidden_imports = [
+    "webview.platforms.winforms",
+    "webview.platforms.edgechromium",
+    "clr",
+    "pythonnet",
+    "clr_loader",
+]
+include_dist_info = ["pythonnet", "clr-loader"]

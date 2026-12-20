@@ -128,6 +128,46 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
     ("django.toml", include_str!("../../../rules/django.toml")),
     ("psycopg.toml", include_str!("../../../rules/psycopg.toml")),
     ("asyncpg.toml", include_str!("../../../rules/asyncpg.toml")),
+    (
+        "openpyxl.toml",
+        include_str!("../../../rules/openpyxl.toml"),
+    ),
+    ("lxml.toml", include_str!("../../../rules/lxml.toml")),
+    (
+        "python_docx.toml",
+        include_str!("../../../rules/python_docx.toml"),
+    ),
+    ("pymupdf.toml", include_str!("../../../rules/pymupdf.toml")),
+    (
+        "onnxruntime.toml",
+        include_str!("../../../rules/onnxruntime.toml"),
+    ),
+    (
+        "tokenizers.toml",
+        include_str!("../../../rules/tokenizers.toml"),
+    ),
+    (
+        "tiktoken.toml",
+        include_str!("../../../rules/tiktoken.toml"),
+    ),
+    (
+        "scikit_learn.toml",
+        include_str!("../../../rules/scikit_learn.toml"),
+    ),
+    (
+        "pywebview.toml",
+        include_str!("../../../rules/pywebview.toml"),
+    ),
+    (
+        "pywebview_win.toml",
+        include_str!("../../../rules/pywebview_win.toml"),
+    ),
+    ("celery.toml", include_str!("../../../rules/celery.toml")),
+    (
+        "gunicorn.toml",
+        include_str!("../../../rules/gunicorn.toml"),
+    ),
+    ("pyarrow.toml", include_str!("../../../rules/pyarrow.toml")),
 ];
 
 /// Load all built-in declarative rules compiled into the binary.
@@ -164,7 +204,7 @@ mod tests {
     #[test]
     fn builtin_rules_parse_cleanly() {
         let rules = load_builtin_rules().unwrap();
-        assert_eq!(rules.len(), 30);
+        assert_eq!(rules.len(), 43);
         assert!(rules.iter().any(|r| r.name == "fastapi"));
         assert!(rules.iter().any(|r| r.name == "pydantic"));
         let pydantic = rules.iter().find(|r| r.name == "pydantic").unwrap();
@@ -441,6 +481,170 @@ mod tests {
             vec!["asyncpg.pgproto.pgproto", "asyncpg.protocol.protocol"]
         );
         assert_eq!(asyncpg.include_dist_info, vec!["asyncpg"]);
+
+        let openpyxl = rules.iter().find(|r| r.name == "openpyxl").unwrap();
+        assert_eq!(openpyxl.triggers, vec!["openpyxl"]);
+        assert_eq!(openpyxl.include_packages, vec!["openpyxl", "et_xmlfile"]);
+        assert_eq!(openpyxl.include_dist_info, vec!["openpyxl", "et-xmlfile"]);
+
+        let lxml = rules.iter().find(|r| r.name == "lxml").unwrap();
+        assert_eq!(lxml.triggers, vec!["lxml"]);
+        assert_eq!(lxml.include_packages, vec!["lxml"]);
+        assert_eq!(lxml.include_dist_info, vec!["lxml"]);
+        assert_eq!(lxml.exclude_asset_prefixes, vec!["lxml/includes/"]);
+
+        let python_docx = rules.iter().find(|r| r.name == "python_docx").unwrap();
+        assert_eq!(python_docx.triggers, vec!["docx"]);
+        assert_eq!(python_docx.include_packages, vec!["docx"]);
+        assert_eq!(python_docx.include_dist_info, vec!["python-docx"]);
+
+        let pymupdf = rules.iter().find(|r| r.name == "pymupdf").unwrap();
+        assert_eq!(pymupdf.triggers, vec!["pymupdf", "fitz"]);
+        assert_eq!(pymupdf.include_packages, vec!["pymupdf", "fitz"]);
+        assert_eq!(pymupdf.include_dist_info, vec!["pymupdf"]);
+        assert_eq!(pymupdf.exclude_asset_prefixes, vec!["pymupdf/mupdf-devel/"]);
+
+        let onnxruntime = rules.iter().find(|r| r.name == "onnxruntime").unwrap();
+        assert_eq!(onnxruntime.triggers, vec!["onnxruntime"]);
+        assert_eq!(onnxruntime.include_packages, vec!["onnxruntime"]);
+        assert_eq!(
+            onnxruntime.include_dist_info,
+            vec!["onnxruntime", "flatbuffers", "protobuf"]
+        );
+        assert_eq!(
+            onnxruntime.exclude_asset_prefixes,
+            vec!["onnxruntime/datasets/", "onnxruntime/tools/"]
+        );
+
+        let tokenizers = rules.iter().find(|r| r.name == "tokenizers").unwrap();
+        assert_eq!(tokenizers.triggers, vec!["tokenizers"]);
+        assert_eq!(tokenizers.include_packages, vec!["tokenizers"]);
+        assert_eq!(
+            tokenizers.include_dist_info,
+            vec!["tokenizers", "huggingface-hub"]
+        );
+
+        let tiktoken = rules.iter().find(|r| r.name == "tiktoken").unwrap();
+        assert_eq!(tiktoken.triggers, vec!["tiktoken"]);
+        assert_eq!(tiktoken.include_packages, vec!["tiktoken", "tiktoken_ext"]);
+        assert_eq!(tiktoken.hidden_imports, vec!["tiktoken_ext.openai_public"]);
+        assert_eq!(tiktoken.include_source_assets, vec!["tiktoken_ext/"]);
+        assert_eq!(tiktoken.include_dist_info, vec!["tiktoken", "regex"]);
+
+        let sklearn = rules.iter().find(|r| r.name == "scikit_learn").unwrap();
+        assert_eq!(sklearn.triggers, vec!["sklearn"]);
+        assert_eq!(sklearn.include_packages, vec!["sklearn"]);
+        assert_eq!(sklearn.include_libs_dirs, vec!["scikit_learn.libs"]);
+        assert_eq!(
+            sklearn.include_dist_info,
+            vec!["scikit-learn", "joblib", "threadpoolctl", "narwhals"]
+        );
+        assert_eq!(sklearn.exclude_modules.len(), 36);
+        assert_eq!(sklearn.exclude_asset_prefixes.len(), 36);
+        assert!(
+            !sklearn
+                .exclude_modules
+                .iter()
+                .any(|m| m == "sklearn.datasets")
+        );
+        assert!(
+            !sklearn
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "sklearn/datasets/")
+        );
+        assert!(
+            sklearn
+                .exclude_asset_prefixes
+                .iter()
+                .any(|p| p == "sklearn/datasets/tests/")
+        );
+
+        let pywebview = rules.iter().find(|r| r.name == "pywebview").unwrap();
+        assert_eq!(pywebview.triggers, vec!["webview"]);
+        assert!(pywebview.target_os.is_empty());
+        assert_eq!(pywebview.include_packages, vec!["webview"]);
+        assert_eq!(pywebview.hidden_imports, vec!["bottle", "proxy_tools"]);
+        assert_eq!(
+            pywebview.include_dist_info,
+            vec!["pywebview", "bottle", "proxy-tools"]
+        );
+
+        let pywebview_win = rules.iter().find(|r| r.name == "pywebview_win").unwrap();
+        assert_eq!(pywebview_win.target_os, vec!["windows"]);
+        assert!(pywebview_win.matches_target_os("windows"));
+        assert!(pywebview_win.matches_target_os("Windows"));
+        assert!(!pywebview_win.matches_target_os("linux"));
+        assert!(!pywebview_win.matches_target_os("macos"));
+        assert_eq!(pywebview_win.triggers, vec!["webview"]);
+        assert_eq!(
+            pywebview_win.include_packages,
+            vec!["pythonnet", "clr_loader"]
+        );
+        assert_eq!(
+            pywebview_win.hidden_imports,
+            vec![
+                "webview.platforms.winforms",
+                "webview.platforms.edgechromium",
+                "clr",
+                "pythonnet",
+                "clr_loader",
+            ]
+        );
+        assert_eq!(
+            pywebview_win.include_dist_info,
+            vec!["pythonnet", "clr-loader"]
+        );
+
+        let celery = rules.iter().find(|r| r.name == "celery").unwrap();
+        assert_eq!(celery.triggers, vec!["celery"]);
+        assert_eq!(
+            celery.include_packages,
+            vec!["celery", "kombu", "billiard", "amqp", "vine"]
+        );
+        assert_eq!(
+            celery.include_dist_info,
+            vec![
+                "celery",
+                "kombu",
+                "billiard",
+                "amqp",
+                "vine",
+                "click-didyoumean",
+                "click-repl",
+                "click-plugins",
+            ]
+        );
+
+        let gunicorn = rules.iter().find(|r| r.name == "gunicorn").unwrap();
+        assert_eq!(gunicorn.target_os, vec!["linux", "macos"]);
+        assert!(!gunicorn.matches_target_os("windows"));
+        assert!(gunicorn.matches_target_os("linux"));
+        assert!(gunicorn.matches_target_os("macos"));
+        assert_eq!(gunicorn.triggers, vec!["gunicorn"]);
+        assert_eq!(gunicorn.include_packages, vec!["gunicorn"]);
+        assert_eq!(
+            gunicorn.hidden_imports,
+            vec![
+                "gunicorn.app.wsgiapp",
+                "gunicorn.workers.sync",
+                "gunicorn.workers.gthread",
+                "gunicorn.workers.gasgi",
+                "gunicorn.http.wsgi",
+            ]
+        );
+        assert_eq!(gunicorn.include_dist_info, vec!["gunicorn"]);
+
+        let pyarrow = rules.iter().find(|r| r.name == "pyarrow").unwrap();
+        assert_eq!(pyarrow.triggers, vec!["pyarrow"]);
+        assert_eq!(pyarrow.include_packages, vec!["pyarrow"]);
+        assert_eq!(pyarrow.include_libs_dirs, vec!["pyarrow.libs"]);
+        assert_eq!(pyarrow.include_dist_info, vec!["pyarrow"]);
+        assert_eq!(pyarrow.exclude_modules, vec!["pyarrow.tests"]);
+        assert_eq!(
+            pyarrow.exclude_asset_prefixes,
+            vec!["pyarrow/include/", "pyarrow/tests/", "pyarrow/src/"]
+        );
     }
 
     #[test]

@@ -1,0 +1,5 @@
+name = "python_docx"
+triggers = ["docx"]
+# Opens `docx/templates/default.docx` and XML templates directly from package directory.
+include_packages = ["docx"]
+include_dist_info = ["python-docx"]
