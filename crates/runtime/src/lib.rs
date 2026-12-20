@@ -195,16 +195,6 @@ impl ResolvedRuntime {
         }
     }
 
-    /// Relative path inside the runtime root where CPython's built-in `zipimport` searches stdlib.
-    pub fn stdlib_zip_rel_path(&self) -> String {
-        let compact = self.compact_version();
-        if is_windows_target(&self.target) {
-            format!("python{compact}.zip")
-        } else {
-            format!("lib/python{compact}.zip")
-        }
-    }
-
     /// Stdlib root directory inside the extracted `python-build-standalone` runtime.
     pub fn stdlib_dir(&self) -> PathBuf {
         if is_windows_target(&self.target) {
@@ -245,143 +235,6 @@ impl RuntimeTrimOptions {
             keep_ctypes: true,
         }
     }
-}
-
-/// Compile trimmed stdlib `.py` sources (plus `sitecustomize.pyc`) into a cached `python3XX.zip`
-/// containing only `.pyc` bytecode (zero `.py` source files left in packaged `runtime/` or `site/`).
-///
-/// When `deflate == false` (`ZIP_STORED`), outer `zstd` compression in `--onefile` achieves a
-/// smaller archive and faster zero-inflate stdlib imports; when `deflate == true`, `--onedir`
-/// stays compact on disk.
-pub fn ensure_stdlib_zip(
-    runtime: &ResolvedRuntime,
-    compiler_python: &Path,
-    deflate: bool,
-) -> Result<PathBuf> {
-    let sc_hash =
-        hex::encode(&Sha256::digest(fast_onepack_archive::SITECUSTOMIZE_PY.as_bytes())[..4]);
-    let mode_tag = if deflate { "deflate" } else { "stored" };
-    let zip_name = format!(
-        "{}-{}+{}-{mode_tag}-{sc_hash}.zip",
-        runtime.target, runtime.python_version, runtime.release_tag
-    );
-    let cache_dir = default_cache_root().join("stdlib-zips");
-    fs::create_dir_all(&cache_dir)?;
-    let zip_path = cache_dir.join(zip_name);
-    if zip_path.is_file() {
-        return Ok(zip_path);
-    }
-
-    let stdlib_root = runtime.stdlib_dir();
-    if !stdlib_root.is_dir() {
-        return Err(RuntimeError::Io(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("stdlib directory not found: {}", stdlib_root.display()),
-        )));
-    }
-
-    // Collect every non-bloat `.py` file inside the runtime stdlib.
-    let mut py_files: Vec<(PathBuf, String)> = Vec::new();
-    for entry_res in WalkDir::new(&stdlib_root).follow_links(false) {
-        let entry = entry_res.map_err(io::Error::other)?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("py") {
-            continue;
-        }
-        let rel_from_rt = path
-            .strip_prefix(&runtime.root_dir)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        if should_trim_runtime_path(&rel_from_rt) {
-            continue;
-        }
-        let rel_in_stdlib = path
-            .strip_prefix(&stdlib_root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        py_files.push((path.to_path_buf(), rel_in_stdlib));
-    }
-    py_files.sort_by(|a, b| a.1.cmp(&b.1));
-
-    let tmp_zip = zip_path.with_extension(format!("zip.tmp-{}", std::process::id()));
-    let sc_src_path = cache_dir.join(format!("sitecustomize-{}.py", std::process::id()));
-    fs::write(&sc_src_path, fast_onepack_archive::SITECUSTOMIZE_PY)?;
-    let job_file = cache_dir.join(format!("jobs-{}.json", std::process::id()));
-    let mut jobs: Vec<serde_json::Value> = py_files
-        .iter()
-        .map(|(src, rel)| {
-            serde_json::json!({
-                "src": src.to_string_lossy(),
-                "rel": rel,
-            })
-        })
-        .collect();
-    jobs.push(serde_json::json!({
-        "src": sc_src_path.to_string_lossy(),
-        "rel": "sitecustomize.py",
-    }));
-    fs::write(&job_file, serde_json::to_vec(&jobs)?)?;
-
-    let py_script = r#"
-import importlib._bootstrap_external as be
-import json, os, sys, zipfile
-from concurrent.futures import ThreadPoolExecutor
-
-jobs_path, out_path, deflate_flag = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
-with open(jobs_path, "r", encoding="utf-8") as jf:
-    jobs = json.load(jf)
-
-def compile_one(job):
-    with open(job["src"], "rb") as f:
-        src = f.read()
-    rel = job["rel"]
-    code = compile(src, rel, "exec", dont_inherit=True, optimize=0)
-    data = be._code_to_timestamp_pyc(code, 0, len(src))
-    pyc_name = rel[:-3] + ".pyc"
-    return (pyc_name, data)
-
-with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
-    compiled = list(ex.map(compile_one, jobs))
-
-comp = zipfile.ZIP_DEFLATED if deflate_flag else zipfile.ZIP_STORED
-with zipfile.ZipFile(out_path, "w", compression=comp, compresslevel=6 if deflate_flag else None) as zf:
-    for pyc_name, data in compiled:
-        info = zipfile.ZipInfo(pyc_name, date_time=(2020, 1, 1, 0, 0, 0))
-        info.compress_type = comp
-        zf.writestr(info, data)
-"#;
-
-    let output = std::process::Command::new(compiler_python)
-        .arg("-I")
-        .arg("-c")
-        .arg(py_script)
-        .arg(&job_file)
-        .arg(&tmp_zip)
-        .arg(if deflate { "1" } else { "0" })
-        .output()?;
-    let _ = fs::remove_file(&job_file);
-    let _ = fs::remove_file(&sc_src_path);
-    if !output.status.success() {
-        let _ = fs::remove_file(&tmp_zip);
-        return Err(RuntimeError::Io(io::Error::other(format!(
-            "failed to compile stdlib zip:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ))));
-    }
-
-    if let Err(err) = fs::rename(&tmp_zip, &zip_path) {
-        let _ = fs::remove_file(&tmp_zip);
-        if zip_path.is_file() {
-            return Ok(zip_path);
-        }
-        return Err(err.into());
-    }
-    Ok(zip_path)
 }
 
 #[derive(Debug, Clone)]
@@ -1323,131 +1176,6 @@ pub fn copy_runtime_embedded(
     Ok(())
 }
 
-/// Collect trimmed runtime files (with stdlib `.py` sources replaced by `stdlib_zip`) as
-/// `InputEntry` records ready for an FOPK archive.
-pub fn collect_runtime_entries(
-    runtime: &ResolvedRuntime,
-    stdlib_zip: &Path,
-    trim: RuntimeTrimOptions,
-) -> Result<Vec<InputEntry>> {
-    let mut entries = Vec::new();
-    for entry_res in WalkDir::new(&runtime.root_dir).follow_links(false) {
-        let entry = entry_res.map_err(io::Error::other)?;
-        let path = entry.path();
-        if path == runtime.root_dir {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&runtime.root_dir)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        if should_trim_runtime_path_with_zip(&rel, trim) {
-            continue;
-        }
-        let ft = entry.file_type();
-        if ft.is_dir() {
-            continue;
-        }
-        if ft.is_symlink() {
-            let link_target = fs::read_link(path)?.to_string_lossy().replace('\\', "/");
-            entries.push(InputEntry {
-                path: rel,
-                kind: EntryKind::Runtime,
-                codec_hint: Codec::Raw,
-                source: InputSource::Symlink(link_target),
-                executable: false,
-                module_name: None,
-                is_package: false,
-                rel_py_path: None,
-            });
-            continue;
-        }
-        let exec = is_executable_file(path, &rel);
-        entries.push(InputEntry {
-            path: rel,
-            kind: EntryKind::Runtime,
-            codec_hint: Codec::Zstd,
-            source: InputSource::File(path.to_path_buf()),
-            executable: exec,
-            module_name: None,
-            is_package: false,
-            rel_py_path: None,
-        });
-    }
-    entries.push(InputEntry {
-        path: runtime.stdlib_zip_rel_path(),
-        kind: EntryKind::Runtime,
-        codec_hint: Codec::Zstd,
-        source: InputSource::File(stdlib_zip.to_path_buf()),
-        executable: false,
-        module_name: None,
-        is_package: false,
-        rel_py_path: None,
-    });
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
-}
-
-/// Copy a trimmed runtime into `dest_dir` (for `--onedir` mode), replacing stdlib `.py` sources
-/// with the compiled `python3XX.zip` bytecode archive.
-pub fn copy_runtime_trimmed(
-    runtime: &ResolvedRuntime,
-    stdlib_zip: &Path,
-    dest_dir: &Path,
-    trim: RuntimeTrimOptions,
-) -> Result<()> {
-    fs::create_dir_all(dest_dir)?;
-    // Copy non-dir files only so we never leave behind empty stdlib directories.
-    for entry_res in WalkDir::new(&runtime.root_dir).follow_links(false) {
-        let entry = entry_res.map_err(io::Error::other)?;
-        let path = entry.path();
-        if path == runtime.root_dir {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&runtime.root_dir)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        if should_trim_runtime_path_with_zip(&rel, trim) {
-            continue;
-        }
-        let ft = entry.file_type();
-        if ft.is_dir() {
-            continue;
-        }
-        let out_path = dest_dir.join(&rel);
-        if ft.is_symlink() {
-            if let Some(p) = out_path.parent() {
-                fs::create_dir_all(p)?;
-            }
-            let target = fs::read_link(path)?.to_string_lossy().into_owned();
-            create_runtime_symlink(&out_path, &target)?;
-        } else {
-            if let Some(p) = out_path.parent() {
-                fs::create_dir_all(p)?;
-            }
-            fs::copy(path, &out_path)?;
-            #[cfg(unix)]
-            if is_executable_file(path, &rel) {
-                let _ = fast_onepack_archive::set_executable_bit(&out_path);
-            }
-        }
-    }
-
-    let zip_dst = dest_dir.join(
-        runtime
-            .stdlib_zip_rel_path()
-            .replace('/', std::path::MAIN_SEPARATOR_STR),
-    );
-    if let Some(p) = zip_dst.parent() {
-        fs::create_dir_all(p)?;
-    }
-    fs::copy(stdlib_zip, &zip_dst)?;
-    Ok(())
-}
-
 /// List all cached runtimes currently stored on disk.
 pub fn list_cached_runtimes() -> Result<Vec<(String, String, String, PathBuf)>> {
     let base = runtime_cache_dir();
@@ -1749,7 +1477,6 @@ mod tests {
         };
         assert_eq!(win.major_minor(), "3.12");
         assert_eq!(win.compact_version(), "312");
-        assert_eq!(win.stdlib_zip_rel_path(), "python312.zip");
         assert_eq!(win.stdlib_dir(), PathBuf::from("rt").join("Lib"));
 
         let mac = ResolvedRuntime {
@@ -1757,7 +1484,6 @@ mod tests {
             python_rel_exe: "bin/python3".into(),
             ..win
         };
-        assert_eq!(mac.stdlib_zip_rel_path(), "lib/python312.zip");
         assert_eq!(
             mac.stdlib_dir(),
             PathBuf::from("rt").join("lib").join("python3.12")
@@ -1773,7 +1499,6 @@ mod tests {
         assert_eq!(win_310.abi_suffix(), "");
         assert_eq!(win_310.major_minor(), "3.10");
         assert_eq!(win_310.compact_version(), "310");
-        assert_eq!(win_310.stdlib_zip_rel_path(), "python310.zip");
 
         let win_314t = ResolvedRuntime {
             python_version: "3.14.11t".into(),
@@ -1785,7 +1510,6 @@ mod tests {
         assert_eq!(win_314t.abi_suffix(), "t");
         assert_eq!(win_314t.major_minor(), "3.14t");
         assert_eq!(win_314t.compact_version(), "314t");
-        assert_eq!(win_314t.stdlib_zip_rel_path(), "python314t.zip");
 
         let linux_315t = ResolvedRuntime {
             python_version: "3.15.3t".into(),
@@ -1795,7 +1519,6 @@ mod tests {
             python_rel_exe: "bin/python3".into(),
         };
         assert_eq!(linux_315t.abi_suffix(), "t");
-        assert_eq!(linux_315t.stdlib_zip_rel_path(), "lib/python315t.zip");
         assert_eq!(
             linux_315t.stdlib_dir(),
             PathBuf::from("rt").join("lib").join("python3.15t")

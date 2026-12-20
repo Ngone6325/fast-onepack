@@ -1,6 +1,6 @@
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_ulong, c_void};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use fast_onepack_archive::{ArchiveEntry, ArchiveReader, EntryKind};
+use fast_onepack_archive::{ArchiveReader, EntryDecompressor, EntryKind, EntrypointKind};
 use libloading::Library;
 
 mod splash;
@@ -128,10 +128,403 @@ struct Frozen313 {
     is_package: c_int,
 }
 
+// --- CPython 3.10–3.13 initialization structs (matching `include/cpython/initconfig.h`) ---
+
+const PY_STATUS_OK: c_int = 0;
+const PY_STATUS_ERROR: c_int = 1;
+const PY_STATUS_EXIT: c_int = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PyStatus {
+    _type: c_int,
+    func: *const c_char,
+    err_msg: *const c_char,
+    exitcode: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PyWideStringList {
+    length: isize,
+    items: *mut *mut WChar,
+}
+
+#[repr(C)]
+struct PyPreConfig {
+    _config_init: c_int,
+    parse_argv: c_int,
+    isolated: c_int,
+    use_environment: c_int,
+    configure_locale: c_int,
+    coerce_c_locale: c_int,
+    coerce_c_locale_warn: c_int,
+    #[cfg(windows)]
+    legacy_windows_fs_encoding: c_int,
+    utf8_mode: c_int,
+    dev_mode: c_int,
+    allocator: c_int,
+}
+
+/// Tail padding keeps `Py_STATS` / `Py_DEBUG` builds (e.g. `_pystats`, `run_presite`) from
+/// overflowing the stack when `PyConfig_InitIsolatedConfig` writes past the release struct end.
+#[repr(C)]
+struct PaddedConfig<T> {
+    cfg: T,
+    _tail_pad: [u64; 8],
+}
+
+#[repr(C)]
+struct PyConfig310 {
+    _config_init: c_int,
+    isolated: c_int,
+    use_environment: c_int,
+    dev_mode: c_int,
+    install_signal_handlers: c_int,
+    use_hash_seed: c_int,
+    hash_seed: c_ulong,
+    faulthandler: c_int,
+    tracemalloc: c_int,
+    import_time: c_int,
+    show_ref_count: c_int,
+    dump_refs: c_int,
+    malloc_stats: c_int,
+    filesystem_encoding: *mut WChar,
+    filesystem_errors: *mut WChar,
+    pycache_prefix: *mut WChar,
+    parse_argv: c_int,
+    orig_argv: PyWideStringList,
+    argv: PyWideStringList,
+    xoptions: PyWideStringList,
+    warnoptions: PyWideStringList,
+    site_import: c_int,
+    bytes_warning: c_int,
+    warn_default_encoding: c_int,
+    inspect: c_int,
+    interactive: c_int,
+    optimization_level: c_int,
+    parser_debug: c_int,
+    write_bytecode: c_int,
+    verbose: c_int,
+    quiet: c_int,
+    user_site_directory: c_int,
+    configure_c_stdio: c_int,
+    buffered_stdio: c_int,
+    stdio_encoding: *mut WChar,
+    stdio_errors: *mut WChar,
+    #[cfg(windows)]
+    legacy_windows_stdio: c_int,
+    check_hash_pycs_mode: *mut WChar,
+    pathconfig_warnings: c_int,
+    program_name: *mut WChar,
+    pythonpath_env: *mut WChar,
+    home: *mut WChar,
+    platlibdir: *mut WChar,
+    module_search_paths_set: c_int,
+    module_search_paths: PyWideStringList,
+    executable: *mut WChar,
+    base_executable: *mut WChar,
+    prefix: *mut WChar,
+    base_prefix: *mut WChar,
+    exec_prefix: *mut WChar,
+    base_exec_prefix: *mut WChar,
+    skip_source_first_line: c_int,
+    run_command: *mut WChar,
+    run_module: *mut WChar,
+    run_filename: *mut WChar,
+    _install_importlib: c_int,
+    _init_main: c_int,
+    _isolated_interpreter: c_int,
+}
+
+#[repr(C)]
+struct PyConfig311 {
+    _config_init: c_int,
+    isolated: c_int,
+    use_environment: c_int,
+    dev_mode: c_int,
+    install_signal_handlers: c_int,
+    use_hash_seed: c_int,
+    hash_seed: c_ulong,
+    faulthandler: c_int,
+    tracemalloc: c_int,
+    import_time: c_int,
+    code_debug_ranges: c_int,
+    show_ref_count: c_int,
+    dump_refs: c_int,
+    dump_refs_file: *mut WChar,
+    malloc_stats: c_int,
+    filesystem_encoding: *mut WChar,
+    filesystem_errors: *mut WChar,
+    pycache_prefix: *mut WChar,
+    parse_argv: c_int,
+    orig_argv: PyWideStringList,
+    argv: PyWideStringList,
+    xoptions: PyWideStringList,
+    warnoptions: PyWideStringList,
+    site_import: c_int,
+    bytes_warning: c_int,
+    warn_default_encoding: c_int,
+    inspect: c_int,
+    interactive: c_int,
+    optimization_level: c_int,
+    parser_debug: c_int,
+    write_bytecode: c_int,
+    verbose: c_int,
+    quiet: c_int,
+    user_site_directory: c_int,
+    configure_c_stdio: c_int,
+    buffered_stdio: c_int,
+    stdio_encoding: *mut WChar,
+    stdio_errors: *mut WChar,
+    #[cfg(windows)]
+    legacy_windows_stdio: c_int,
+    check_hash_pycs_mode: *mut WChar,
+    use_frozen_modules: c_int,
+    safe_path: c_int,
+    pathconfig_warnings: c_int,
+    program_name: *mut WChar,
+    pythonpath_env: *mut WChar,
+    home: *mut WChar,
+    platlibdir: *mut WChar,
+    module_search_paths_set: c_int,
+    module_search_paths: PyWideStringList,
+    stdlib_dir: *mut WChar,
+    executable: *mut WChar,
+    base_executable: *mut WChar,
+    prefix: *mut WChar,
+    base_prefix: *mut WChar,
+    exec_prefix: *mut WChar,
+    base_exec_prefix: *mut WChar,
+    skip_source_first_line: c_int,
+    run_command: *mut WChar,
+    run_module: *mut WChar,
+    run_filename: *mut WChar,
+    _install_importlib: c_int,
+    _init_main: c_int,
+    _isolated_interpreter: c_int,
+    _is_python_build: c_int,
+}
+
+#[repr(C)]
+struct PyConfig312 {
+    _config_init: c_int,
+    isolated: c_int,
+    use_environment: c_int,
+    dev_mode: c_int,
+    install_signal_handlers: c_int,
+    use_hash_seed: c_int,
+    hash_seed: c_ulong,
+    faulthandler: c_int,
+    tracemalloc: c_int,
+    perf_profiling: c_int,
+    import_time: c_int,
+    code_debug_ranges: c_int,
+    show_ref_count: c_int,
+    dump_refs: c_int,
+    dump_refs_file: *mut WChar,
+    malloc_stats: c_int,
+    filesystem_encoding: *mut WChar,
+    filesystem_errors: *mut WChar,
+    pycache_prefix: *mut WChar,
+    parse_argv: c_int,
+    orig_argv: PyWideStringList,
+    argv: PyWideStringList,
+    xoptions: PyWideStringList,
+    warnoptions: PyWideStringList,
+    site_import: c_int,
+    bytes_warning: c_int,
+    warn_default_encoding: c_int,
+    inspect: c_int,
+    interactive: c_int,
+    optimization_level: c_int,
+    parser_debug: c_int,
+    write_bytecode: c_int,
+    verbose: c_int,
+    quiet: c_int,
+    user_site_directory: c_int,
+    configure_c_stdio: c_int,
+    buffered_stdio: c_int,
+    stdio_encoding: *mut WChar,
+    stdio_errors: *mut WChar,
+    #[cfg(windows)]
+    legacy_windows_stdio: c_int,
+    check_hash_pycs_mode: *mut WChar,
+    use_frozen_modules: c_int,
+    safe_path: c_int,
+    int_max_str_digits: c_int,
+    pathconfig_warnings: c_int,
+    program_name: *mut WChar,
+    pythonpath_env: *mut WChar,
+    home: *mut WChar,
+    platlibdir: *mut WChar,
+    module_search_paths_set: c_int,
+    module_search_paths: PyWideStringList,
+    stdlib_dir: *mut WChar,
+    executable: *mut WChar,
+    base_executable: *mut WChar,
+    prefix: *mut WChar,
+    base_prefix: *mut WChar,
+    exec_prefix: *mut WChar,
+    base_exec_prefix: *mut WChar,
+    skip_source_first_line: c_int,
+    run_command: *mut WChar,
+    run_module: *mut WChar,
+    run_filename: *mut WChar,
+    _install_importlib: c_int,
+    _init_main: c_int,
+    _is_python_build: c_int,
+}
+
+#[repr(C)]
+struct PyConfig313 {
+    _config_init: c_int,
+    isolated: c_int,
+    use_environment: c_int,
+    dev_mode: c_int,
+    install_signal_handlers: c_int,
+    use_hash_seed: c_int,
+    hash_seed: c_ulong,
+    faulthandler: c_int,
+    tracemalloc: c_int,
+    perf_profiling: c_int,
+    import_time: c_int,
+    code_debug_ranges: c_int,
+    show_ref_count: c_int,
+    dump_refs: c_int,
+    dump_refs_file: *mut WChar,
+    malloc_stats: c_int,
+    filesystem_encoding: *mut WChar,
+    filesystem_errors: *mut WChar,
+    pycache_prefix: *mut WChar,
+    parse_argv: c_int,
+    orig_argv: PyWideStringList,
+    argv: PyWideStringList,
+    xoptions: PyWideStringList,
+    warnoptions: PyWideStringList,
+    site_import: c_int,
+    bytes_warning: c_int,
+    warn_default_encoding: c_int,
+    inspect: c_int,
+    interactive: c_int,
+    optimization_level: c_int,
+    parser_debug: c_int,
+    write_bytecode: c_int,
+    verbose: c_int,
+    quiet: c_int,
+    user_site_directory: c_int,
+    configure_c_stdio: c_int,
+    buffered_stdio: c_int,
+    stdio_encoding: *mut WChar,
+    stdio_errors: *mut WChar,
+    #[cfg(windows)]
+    legacy_windows_stdio: c_int,
+    check_hash_pycs_mode: *mut WChar,
+    use_frozen_modules: c_int,
+    safe_path: c_int,
+    int_max_str_digits: c_int,
+    cpu_count: c_int,
+    pathconfig_warnings: c_int,
+    program_name: *mut WChar,
+    pythonpath_env: *mut WChar,
+    home: *mut WChar,
+    platlibdir: *mut WChar,
+    module_search_paths_set: c_int,
+    module_search_paths: PyWideStringList,
+    stdlib_dir: *mut WChar,
+    executable: *mut WChar,
+    base_executable: *mut WChar,
+    prefix: *mut WChar,
+    base_prefix: *mut WChar,
+    exec_prefix: *mut WChar,
+    base_exec_prefix: *mut WChar,
+    skip_source_first_line: c_int,
+    run_command: *mut WChar,
+    run_module: *mut WChar,
+    run_filename: *mut WChar,
+    sys_path_0: *mut WChar,
+    _install_importlib: c_int,
+    _init_main: c_int,
+    _is_python_build: c_int,
+}
+
+#[repr(C)]
+struct PyConfig313Ft {
+    _config_init: c_int,
+    isolated: c_int,
+    use_environment: c_int,
+    dev_mode: c_int,
+    install_signal_handlers: c_int,
+    use_hash_seed: c_int,
+    hash_seed: c_ulong,
+    faulthandler: c_int,
+    tracemalloc: c_int,
+    perf_profiling: c_int,
+    import_time: c_int,
+    code_debug_ranges: c_int,
+    show_ref_count: c_int,
+    dump_refs: c_int,
+    dump_refs_file: *mut WChar,
+    malloc_stats: c_int,
+    filesystem_encoding: *mut WChar,
+    filesystem_errors: *mut WChar,
+    pycache_prefix: *mut WChar,
+    parse_argv: c_int,
+    orig_argv: PyWideStringList,
+    argv: PyWideStringList,
+    xoptions: PyWideStringList,
+    warnoptions: PyWideStringList,
+    site_import: c_int,
+    bytes_warning: c_int,
+    warn_default_encoding: c_int,
+    inspect: c_int,
+    interactive: c_int,
+    optimization_level: c_int,
+    parser_debug: c_int,
+    write_bytecode: c_int,
+    verbose: c_int,
+    quiet: c_int,
+    user_site_directory: c_int,
+    configure_c_stdio: c_int,
+    buffered_stdio: c_int,
+    stdio_encoding: *mut WChar,
+    stdio_errors: *mut WChar,
+    #[cfg(windows)]
+    legacy_windows_stdio: c_int,
+    check_hash_pycs_mode: *mut WChar,
+    use_frozen_modules: c_int,
+    safe_path: c_int,
+    int_max_str_digits: c_int,
+    cpu_count: c_int,
+    enable_gil: c_int,
+    pathconfig_warnings: c_int,
+    program_name: *mut WChar,
+    pythonpath_env: *mut WChar,
+    home: *mut WChar,
+    platlibdir: *mut WChar,
+    module_search_paths_set: c_int,
+    module_search_paths: PyWideStringList,
+    stdlib_dir: *mut WChar,
+    executable: *mut WChar,
+    base_executable: *mut WChar,
+    prefix: *mut WChar,
+    base_prefix: *mut WChar,
+    exec_prefix: *mut WChar,
+    base_exec_prefix: *mut WChar,
+    skip_source_first_line: c_int,
+    run_command: *mut WChar,
+    run_module: *mut WChar,
+    run_filename: *mut WChar,
+    sys_path_0: *mut WChar,
+    _install_importlib: c_int,
+    _init_main: c_int,
+    _is_python_build: c_int,
+}
+
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
-static MODULE_METHODS: SyncCell<[PyMethodDef; 11]> = SyncCell(UnsafeCell::new([
+static MODULE_METHODS: SyncCell<[PyMethodDef; 12]> = SyncCell(UnsafeCell::new([
     PyMethodDef {
         ml_name: c"load_pyc".as_ptr(),
         ml_meth: Some(py_load_pyc),
@@ -157,8 +550,14 @@ static MODULE_METHODS: SyncCell<[PyMethodDef; 11]> = SyncCell(UnsafeCell::new([
         ml_doc: ptr::null(),
     },
     PyMethodDef {
-        ml_name: c"manifest_json".as_ptr(),
-        ml_meth: Some(py_manifest_json),
+        ml_name: c"entry_info".as_ptr(),
+        ml_meth: Some(py_entry_info),
+        ml_flags: METH_NOARGS,
+        ml_doc: ptr::null(),
+    },
+    PyMethodDef {
+        ml_name: c"dll_dirs".as_ptr(),
+        ml_meth: Some(py_dll_dirs),
         ml_flags: METH_NOARGS,
         ml_doc: ptr::null(),
     },
@@ -246,21 +645,18 @@ static MODULE_DEF_FT: SyncCell<PyModuleDefFt> = SyncCell(UnsafeCell::new(PyModul
 }));
 
 struct PyApi {
-    py_set_program_name: unsafe extern "C" fn(*const WChar),
-    py_set_python_home: unsafe extern "C" fn(*const WChar),
-    py_import_append_inittab:
-        unsafe extern "C" fn(*const c_char, Option<unsafe extern "C" fn() -> *mut c_void>) -> c_int,
     py_import_frozen_modules_ptr: *mut *const c_void,
-    py_initialize_ex: unsafe extern "C" fn(c_int),
     py_finalize_ex: unsafe extern "C" fn() -> c_int,
-    py_sys_set_argv_ex: unsafe extern "C" fn(c_int, *mut *mut WChar, c_int),
     py_run_simple_string: unsafe extern "C" fn(*const c_char) -> c_int,
     py_module_create2: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
     py_unstable_module_set_gil: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     py_bytes_from_string_and_size: unsafe extern "C" fn(*const c_char, isize) -> *mut c_void,
     py_unicode_from_string_and_size: unsafe extern "C" fn(*const c_char, isize) -> *mut c_void,
     py_unicode_as_utf8: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-    py_long_as_long: unsafe extern "C" fn(*mut c_void) -> std::ffi::c_long,
+    py_long_as_long: unsafe extern "C" fn(*mut c_void) -> c_long,
+    py_long_from_long: unsafe extern "C" fn(c_long) -> *mut c_void,
+    py_tuple_new: unsafe extern "C" fn(isize) -> *mut c_void,
+    py_tuple_set_item: unsafe extern "C" fn(*mut c_void, isize, *mut c_void) -> c_int,
     py_err_set_string: unsafe extern "C" fn(*mut c_void, *const c_char),
     py_err_occurred: unsafe extern "C" fn() -> *mut c_void,
     py_err_clear: unsafe extern "C" fn(),
@@ -268,6 +664,7 @@ struct PyApi {
     py_exc_runtime_error_ptr: *const *mut c_void,
     py_none_ptr: *mut c_void,
     py_inc_ref: unsafe extern "C" fn(*mut c_void),
+    py_dec_ref: unsafe extern "C" fn(*mut c_void),
 }
 
 // SAFETY: `PyApi` stores function pointers and immutable global CPython data addresses valid for
@@ -275,8 +672,49 @@ struct PyApi {
 unsafe impl Send for PyApi {}
 unsafe impl Sync for PyApi {}
 
+struct PyInitConfigApi {
+    create: unsafe extern "C" fn() -> *mut c_void,
+    free: unsafe extern "C" fn(*mut c_void),
+    get_error: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> c_int,
+    get_exit_code: unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int,
+    set_int: unsafe extern "C" fn(*mut c_void, *const c_char, i64) -> c_int,
+    set_str: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    set_str_list:
+        unsafe extern "C" fn(*mut c_void, *const c_char, usize, *const *const c_char) -> c_int,
+    add_module: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        Option<unsafe extern "C" fn() -> *mut c_void>,
+    ) -> c_int,
+    initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+struct LegacyInitApi {
+    import_append_inittab:
+        unsafe extern "C" fn(*const c_char, Option<unsafe extern "C" fn() -> *mut c_void>) -> c_int,
+    pre_init_isolated: unsafe extern "C" fn(*mut PyPreConfig),
+    pre_initialize: unsafe extern "C" fn(*const PyPreConfig) -> PyStatus,
+    config_init_isolated: unsafe extern "C" fn(*mut c_void),
+    config_clear: unsafe extern "C" fn(*mut c_void),
+    config_set_string: unsafe extern "C" fn(*mut c_void, *mut *mut WChar, *const WChar) -> PyStatus,
+    config_set_argv: unsafe extern "C" fn(*mut c_void, isize, *const *mut WChar) -> PyStatus,
+    config_set_wide_string_list: unsafe extern "C" fn(
+        *mut c_void,
+        *mut PyWideStringList,
+        isize,
+        *mut *mut WChar,
+    ) -> PyStatus,
+    initialize_from_config: unsafe extern "C" fn(*const c_void) -> PyStatus,
+}
+
+struct ArchiveHandle {
+    file: File,
+    decompressor: EntryDecompressor,
+}
+
 struct FrozenStorage {
     _names: Vec<CString>,
+    /// Full `.pyc` buffers (with the 16-byte PEP 552 header); frozen entries point at `+16`.
     _blobs: Vec<Vec<u8>>,
     _table310: Vec<Frozen310>,
     _table312: Vec<Frozen312>,
@@ -289,12 +727,12 @@ unsafe impl Sync for FrozenStorage {}
 
 struct StubState {
     reader: ArchiveReader,
-    archive_file: Mutex<File>,
-    bytecode_map: HashMap<String, ArchiveEntry>,
+    archive_handle: Mutex<ArchiveHandle>,
+    bytecode_map: HashMap<String, usize>,
     index_tsv: String,
-    virtual_data_map: HashMap<String, ArchiveEntry>,
+    virtual_data_map: HashMap<String, usize>,
     virtual_data_index: String,
-    manifest_json: String,
+    dll_dirs: Vec<String>,
     exe_path: String,
     site_dir: String,
     runtime_dir: String,
@@ -340,6 +778,27 @@ unsafe fn py_str(api: &PyApi, s: &str) -> *mut c_void {
     unsafe { (api.py_unicode_from_string_and_size)(s.as_ptr() as *const c_char, s.len() as isize) }
 }
 
+unsafe fn py_str_tuple(api: &PyApi, items: &[String]) -> *mut c_void {
+    unsafe {
+        let tup = (api.py_tuple_new)(items.len() as isize);
+        if tup.is_null() {
+            return ptr::null_mut();
+        }
+        for (i, s) in items.iter().enumerate() {
+            let obj = py_str(api, s);
+            if obj.is_null() {
+                (api.py_dec_ref)(tup);
+                return ptr::null_mut();
+            }
+            if (api.py_tuple_set_item)(tup, i as isize, obj) != 0 {
+                (api.py_dec_ref)(tup);
+                return ptr::null_mut();
+            }
+        }
+        tup
+    }
+}
+
 unsafe fn py_return_none(api: &PyApi) -> *mut c_void {
     unsafe {
         (api.py_inc_ref)(api.py_none_ptr);
@@ -377,7 +836,7 @@ unsafe extern "C" fn pyinit_fast_onepack() -> *mut c_void {
 
 unsafe fn py_read_mapped_entry(
     state: &StubState,
-    map: &HashMap<String, ArchiveEntry>,
+    map: &HashMap<String, usize>,
     arg: *mut c_void,
     non_utf8_msg: &CStr,
 ) -> *mut c_void {
@@ -390,19 +849,21 @@ unsafe fn py_read_mapped_entry(
             (state.api.py_err_set_string)(*state.api.py_exc_key_error_ptr, non_utf8_msg.as_ptr());
             return ptr::null_mut();
         };
-        let Some(entry) = map.get(name) else {
+        let Some(&idx) = map.get(name) else {
             let msg = CString::new(name).unwrap_or_default();
             (state.api.py_err_set_string)(*state.api.py_exc_key_error_ptr, msg.as_ptr());
             return ptr::null_mut();
         };
+        let entry = &state.reader.manifest.entries[idx];
         let read_res = state
-            .archive_file
+            .archive_handle
             .lock()
             .map_err(|_| "archive mutex poisoned".to_string())
-            .and_then(|mut file| {
+            .and_then(|mut handle| {
+                let ArchiveHandle { file, decompressor } = &mut *handle;
                 state
                     .reader
-                    .read_entry_with_file(&mut file, entry)
+                    .read_entry_with_file_and_decompressor(file, entry, decompressor)
                     .map_err(|e| format!("failed to load {name}: {e}"))
             });
         match read_res {
@@ -447,11 +908,57 @@ unsafe extern "C" fn py_data_index(_self: *mut c_void, _arg: *mut c_void) -> *mu
     unsafe { py_str(&state.api, &state.virtual_data_index) }
 }
 
-unsafe extern "C" fn py_manifest_json(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
+fn entry_kind_str(kind: EntrypointKind) -> &'static str {
+    match kind {
+        EntrypointKind::Asgi => "asgi",
+        EntrypointKind::Script => "script",
+        EntrypointKind::Module => "module",
+    }
+}
+
+unsafe extern "C" fn py_entry_info(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
     let Some(state) = STATE.get() else {
         return ptr::null_mut();
     };
-    unsafe { py_str(&state.api, &state.manifest_json) }
+    let manifest = &state.reader.manifest;
+    let api = &state.api;
+    unsafe {
+        let tup = (api.py_tuple_new)(5);
+        if tup.is_null() {
+            return ptr::null_mut();
+        }
+        let items = [
+            py_str(api, entry_kind_str(manifest.entry_kind)),
+            py_str(api, &manifest.entry),
+            py_str_tuple(api, &manifest.uvicorn_options),
+            py_str(api, &manifest.default_host),
+            (api.py_long_from_long)(c_long::from(manifest.default_port)),
+        ];
+        let mut failed = false;
+        for (i, item) in items.into_iter().enumerate() {
+            if item.is_null() {
+                failed = true;
+                continue;
+            }
+            if failed {
+                (api.py_dec_ref)(item);
+            } else if (api.py_tuple_set_item)(tup, i as isize, item) != 0 {
+                failed = true;
+            }
+        }
+        if failed {
+            (api.py_dec_ref)(tup);
+            return ptr::null_mut();
+        }
+        tup
+    }
+}
+
+unsafe extern "C" fn py_dll_dirs(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
+    let Some(state) = STATE.get() else {
+        return ptr::null_mut();
+    };
+    unsafe { py_str_tuple(&state.api, &state.dll_dirs) }
 }
 
 unsafe extern "C" fn py_exe_path(_self: *mut c_void, _arg: *mut c_void) -> *mut c_void {
@@ -621,36 +1128,29 @@ fn load_libpython(_runtime_dir: &Path, lib_path: &Path) -> Result<Library, Strin
     }
 }
 
+macro_rules! load_sym {
+    ($lib:expr, $name:expr, $ty:ty) => {{
+        let s = unsafe { $lib.get::<$ty>($name) }
+            .map_err(|e| format!("missing symbol {}: {e}", String::from_utf8_lossy($name)))?;
+        *s
+    }};
+}
+
 unsafe fn load_api(lib: &Library) -> Result<PyApi, String> {
-    macro_rules! sym {
-        ($name:expr, $ty:ty) => {{
-            let s = unsafe { lib.get::<$ty>($name) }
-                .map_err(|e| format!("missing symbol {}: {e}", String::from_utf8_lossy($name)))?;
-            *s
-        }};
-    }
     Ok(PyApi {
-        py_set_program_name: sym!(b"Py_SetProgramName\0", unsafe extern "C" fn(*const WChar)),
-        py_set_python_home: sym!(b"Py_SetPythonHome\0", unsafe extern "C" fn(*const WChar)),
-        py_import_append_inittab: sym!(
-            b"PyImport_AppendInittab\0",
-            unsafe extern "C" fn(
-                *const c_char,
-                Option<unsafe extern "C" fn() -> *mut c_void>,
-            ) -> c_int
+        py_import_frozen_modules_ptr: load_sym!(
+            lib,
+            b"PyImport_FrozenModules\0",
+            *mut *const c_void
         ),
-        py_import_frozen_modules_ptr: sym!(b"PyImport_FrozenModules\0", *mut *const c_void),
-        py_initialize_ex: sym!(b"Py_InitializeEx\0", unsafe extern "C" fn(c_int)),
-        py_finalize_ex: sym!(b"Py_FinalizeEx\0", unsafe extern "C" fn() -> c_int),
-        py_sys_set_argv_ex: sym!(
-            b"PySys_SetArgvEx\0",
-            unsafe extern "C" fn(c_int, *mut *mut WChar, c_int)
-        ),
-        py_run_simple_string: sym!(
+        py_finalize_ex: load_sym!(lib, b"Py_FinalizeEx\0", unsafe extern "C" fn() -> c_int),
+        py_run_simple_string: load_sym!(
+            lib,
             b"PyRun_SimpleString\0",
             unsafe extern "C" fn(*const c_char) -> c_int
         ),
-        py_module_create2: sym!(
+        py_module_create2: load_sym!(
+            lib,
             b"PyModule_Create2\0",
             unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void
         ),
@@ -661,44 +1161,479 @@ unsafe fn load_api(lib: &Library) -> Result<PyApi, String> {
         }
         .ok()
         .map(|s| *s),
-        py_bytes_from_string_and_size: sym!(
+        py_bytes_from_string_and_size: load_sym!(
+            lib,
             b"PyBytes_FromStringAndSize\0",
             unsafe extern "C" fn(*const c_char, isize) -> *mut c_void
         ),
-        py_unicode_from_string_and_size: sym!(
+        py_unicode_from_string_and_size: load_sym!(
+            lib,
             b"PyUnicode_FromStringAndSize\0",
             unsafe extern "C" fn(*const c_char, isize) -> *mut c_void
         ),
-        py_unicode_as_utf8: sym!(
+        py_unicode_as_utf8: load_sym!(
+            lib,
             b"PyUnicode_AsUTF8\0",
             unsafe extern "C" fn(*mut c_void) -> *const c_char
         ),
-        py_long_as_long: sym!(
+        py_long_as_long: load_sym!(
+            lib,
             b"PyLong_AsLong\0",
-            unsafe extern "C" fn(*mut c_void) -> std::ffi::c_long
+            unsafe extern "C" fn(*mut c_void) -> c_long
         ),
-        py_err_set_string: sym!(
+        py_long_from_long: load_sym!(
+            lib,
+            b"PyLong_FromLong\0",
+            unsafe extern "C" fn(c_long) -> *mut c_void
+        ),
+        py_tuple_new: load_sym!(
+            lib,
+            b"PyTuple_New\0",
+            unsafe extern "C" fn(isize) -> *mut c_void
+        ),
+        py_tuple_set_item: load_sym!(
+            lib,
+            b"PyTuple_SetItem\0",
+            unsafe extern "C" fn(*mut c_void, isize, *mut c_void) -> c_int
+        ),
+        py_err_set_string: load_sym!(
+            lib,
             b"PyErr_SetString\0",
             unsafe extern "C" fn(*mut c_void, *const c_char)
         ),
-        py_err_occurred: sym!(b"PyErr_Occurred\0", unsafe extern "C" fn() -> *mut c_void),
-        py_err_clear: sym!(b"PyErr_Clear\0", unsafe extern "C" fn()),
-        py_exc_key_error_ptr: sym!(b"PyExc_KeyError\0", *const *mut c_void),
-        py_exc_runtime_error_ptr: sym!(b"PyExc_RuntimeError\0", *const *mut c_void),
+        py_err_occurred: load_sym!(
+            lib,
+            b"PyErr_Occurred\0",
+            unsafe extern "C" fn() -> *mut c_void
+        ),
+        py_err_clear: load_sym!(lib, b"PyErr_Clear\0", unsafe extern "C" fn()),
+        py_exc_key_error_ptr: load_sym!(lib, b"PyExc_KeyError\0", *const *mut c_void),
+        py_exc_runtime_error_ptr: load_sym!(lib, b"PyExc_RuntimeError\0", *const *mut c_void),
         py_none_ptr: {
             let p = unsafe { lib.get::<*mut c_void>(b"_Py_NoneStruct\0") }
                 .map_err(|e| format!("missing _Py_NoneStruct: {e}"))?;
             *p
         },
-        py_inc_ref: sym!(b"Py_IncRef\0", unsafe extern "C" fn(*mut c_void)),
+        py_inc_ref: load_sym!(lib, b"Py_IncRef\0", unsafe extern "C" fn(*mut c_void)),
+        py_dec_ref: load_sym!(lib, b"Py_DecRef\0", unsafe extern "C" fn(*mut c_void)),
     })
 }
 
-fn set_optional_flag(lib: &Library, name: &[u8], val: c_int) {
-    if let Ok(sym) = unsafe { lib.get::<*mut c_int>(name) } {
-        unsafe {
-            **sym = val;
+unsafe fn try_load_init_config_api(lib: &Library) -> Result<Option<PyInitConfigApi>, String> {
+    let Ok(create) =
+        (unsafe { lib.get::<unsafe extern "C" fn() -> *mut c_void>(b"PyInitConfig_Create\0") })
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PyInitConfigApi {
+        create: *create,
+        free: load_sym!(
+            lib,
+            b"PyInitConfig_Free\0",
+            unsafe extern "C" fn(*mut c_void)
+        ),
+        get_error: load_sym!(
+            lib,
+            b"PyInitConfig_GetError\0",
+            unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> c_int
+        ),
+        get_exit_code: load_sym!(
+            lib,
+            b"PyInitConfig_GetExitCode\0",
+            unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int
+        ),
+        set_int: load_sym!(
+            lib,
+            b"PyInitConfig_SetInt\0",
+            unsafe extern "C" fn(*mut c_void, *const c_char, i64) -> c_int
+        ),
+        set_str: load_sym!(
+            lib,
+            b"PyInitConfig_SetStr\0",
+            unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int
+        ),
+        set_str_list: load_sym!(
+            lib,
+            b"PyInitConfig_SetStrList\0",
+            unsafe extern "C" fn(*mut c_void, *const c_char, usize, *const *const c_char) -> c_int
+        ),
+        add_module: load_sym!(
+            lib,
+            b"PyInitConfig_AddModule\0",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const c_char,
+                Option<unsafe extern "C" fn() -> *mut c_void>,
+            ) -> c_int
+        ),
+        initialize: load_sym!(
+            lib,
+            b"Py_InitializeFromInitConfig\0",
+            unsafe extern "C" fn(*mut c_void) -> c_int
+        ),
+    }))
+}
+
+unsafe fn load_legacy_init_api(lib: &Library) -> Result<LegacyInitApi, String> {
+    Ok(LegacyInitApi {
+        import_append_inittab: load_sym!(
+            lib,
+            b"PyImport_AppendInittab\0",
+            unsafe extern "C" fn(
+                *const c_char,
+                Option<unsafe extern "C" fn() -> *mut c_void>,
+            ) -> c_int
+        ),
+        pre_init_isolated: load_sym!(
+            lib,
+            b"PyPreConfig_InitIsolatedConfig\0",
+            unsafe extern "C" fn(*mut PyPreConfig)
+        ),
+        pre_initialize: load_sym!(
+            lib,
+            b"Py_PreInitialize\0",
+            unsafe extern "C" fn(*const PyPreConfig) -> PyStatus
+        ),
+        config_init_isolated: load_sym!(
+            lib,
+            b"PyConfig_InitIsolatedConfig\0",
+            unsafe extern "C" fn(*mut c_void)
+        ),
+        config_clear: load_sym!(lib, b"PyConfig_Clear\0", unsafe extern "C" fn(*mut c_void)),
+        config_set_string: load_sym!(
+            lib,
+            b"PyConfig_SetString\0",
+            unsafe extern "C" fn(*mut c_void, *mut *mut WChar, *const WChar) -> PyStatus
+        ),
+        config_set_argv: load_sym!(
+            lib,
+            b"PyConfig_SetArgv\0",
+            unsafe extern "C" fn(*mut c_void, isize, *const *mut WChar) -> PyStatus
+        ),
+        config_set_wide_string_list: load_sym!(
+            lib,
+            b"PyConfig_SetWideStringList\0",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut PyWideStringList,
+                isize,
+                *mut *mut WChar,
+            ) -> PyStatus
+        ),
+        initialize_from_config: load_sym!(
+            lib,
+            b"Py_InitializeFromConfig\0",
+            unsafe extern "C" fn(*const c_void) -> PyStatus
+        ),
+    })
+}
+
+enum InitOutcome {
+    Ready,
+    Exit(i32),
+}
+
+struct InitConfigGuard {
+    cfg: *mut c_void,
+    free: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for InitConfigGuard {
+    fn drop(&mut self) {
+        if !self.cfg.is_null() {
+            unsafe { (self.free)(self.cfg) };
         }
+    }
+}
+
+struct PyConfigGuard {
+    cfg: *mut c_void,
+    clear: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for PyConfigGuard {
+    fn drop(&mut self) {
+        if !self.cfg.is_null() {
+            unsafe { (self.clear)(self.cfg) };
+        }
+    }
+}
+
+fn check_py_status(status: PyStatus, context: &str) -> Result<InitOutcome, String> {
+    match status._type {
+        PY_STATUS_OK => Ok(InitOutcome::Ready),
+        PY_STATUS_EXIT => Ok(InitOutcome::Exit(status.exitcode)),
+        PY_STATUS_ERROR => {
+            let func = if status.func.is_null() {
+                context
+            } else {
+                unsafe { CStr::from_ptr(status.func) }
+                    .to_str()
+                    .unwrap_or(context)
+            };
+            let msg = if status.err_msg.is_null() {
+                "unknown error"
+            } else {
+                unsafe { CStr::from_ptr(status.err_msg) }
+                    .to_str()
+                    .unwrap_or("non-utf8 error message")
+            };
+            Err(format!("{func}: {msg}"))
+        }
+        other => Err(format!(
+            "{context} returned unexpected PyStatus type {other}"
+        )),
+    }
+}
+
+fn check_init_config_rc(
+    ic: &PyInitConfigApi,
+    cfg: *mut c_void,
+    rc: c_int,
+    context: &str,
+) -> Result<InitOutcome, String> {
+    if rc == 0 {
+        return Ok(InitOutcome::Ready);
+    }
+    let mut err_msg: *const c_char = ptr::null();
+    let mut exitcode: c_int = 1;
+    unsafe {
+        if (ic.get_error)(cfg, &mut err_msg) != 0 && !err_msg.is_null() {
+            let msg = CStr::from_ptr(err_msg)
+                .to_str()
+                .unwrap_or("non-utf8 error message");
+            return Err(format!("{context}: {msg}"));
+        }
+        if (ic.get_exit_code)(cfg, &mut exitcode) != 0 {
+            return Ok(InitOutcome::Exit(exitcode));
+        }
+    }
+    Err(format!("{context} failed (code {rc})"))
+}
+
+fn build_argv_strings(exe_path: &str) -> Vec<String> {
+    let mut args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if args.is_empty() {
+        args.push(exe_path.to_owned());
+    } else {
+        args[0] = exe_path.to_owned();
+    }
+    args
+}
+
+/// Initialize CPython 3.14+ (including free-threaded builds) via opaque PEP 741 `PyInitConfig`.
+fn initialize_with_init_config(
+    ic: &PyInitConfigApi,
+    state: &StubState,
+) -> Result<InitOutcome, String> {
+    let cfg = unsafe { (ic.create)() };
+    if cfg.is_null() {
+        return Err("PyInitConfig_Create returned null".into());
+    }
+    let guard = InitConfigGuard { cfg, free: ic.free };
+
+    let exe_c = CString::new(state.exe_path.as_str())
+        .map_err(|e| format!("invalid executable path for PyInitConfig: {e}"))?;
+    let home_c = CString::new(state.runtime_dir.as_str())
+        .map_err(|e| format!("invalid runtime dir for PyInitConfig: {e}"))?;
+    let argv_c: Vec<CString> = build_argv_strings(&state.exe_path)
+        .into_iter()
+        .map(|s| CString::new(s).map_err(|e| format!("invalid argv entry for PyInitConfig: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let argv_ptrs: Vec<*const c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
+
+    macro_rules! set_str {
+        ($opt:expr, $val:expr) => {
+            let rc = unsafe { (ic.set_str)(guard.cfg, $opt.as_ptr(), $val.as_ptr()) };
+            check_init_config_rc(
+                ic,
+                guard.cfg,
+                rc,
+                concat!("PyInitConfig_SetStr(", stringify!($opt), ")"),
+            )?;
+        };
+    }
+    macro_rules! set_int {
+        ($opt:expr, $val:expr) => {
+            let rc = unsafe { (ic.set_int)(guard.cfg, $opt.as_ptr(), $val) };
+            check_init_config_rc(
+                ic,
+                guard.cfg,
+                rc,
+                concat!("PyInitConfig_SetInt(", stringify!($opt), ")"),
+            )?;
+        };
+    }
+    macro_rules! set_str_list {
+        ($opt:expr, $ptrs:expr) => {
+            let rc =
+                unsafe { (ic.set_str_list)(guard.cfg, $opt.as_ptr(), $ptrs.len(), $ptrs.as_ptr()) };
+            check_init_config_rc(
+                ic,
+                guard.cfg,
+                rc,
+                concat!("PyInitConfig_SetStrList(", stringify!($opt), ")"),
+            )?;
+        };
+    }
+
+    set_str!(c"program_name", exe_c);
+    set_str!(c"executable", exe_c);
+    set_str!(c"base_executable", exe_c);
+    set_str!(c"home", home_c);
+    set_str_list!(c"argv", argv_ptrs);
+    set_str_list!(c"orig_argv", argv_ptrs);
+
+    set_int!(c"site_import", 0);
+    set_int!(c"user_site_directory", 0);
+    set_int!(c"utf8_mode", 1);
+    set_int!(c"buffered_stdio", 0);
+    set_int!(c"write_bytecode", 0);
+    set_int!(c"isolated", 1);
+    set_int!(c"use_environment", 0);
+    set_int!(c"parse_argv", 0);
+    set_int!(c"safe_path", 1);
+    set_int!(c"configure_c_stdio", 0);
+
+    let rc = unsafe {
+        (ic.add_module)(
+            guard.cfg,
+            c"_fast_onepack".as_ptr(),
+            Some(pyinit_fast_onepack),
+        )
+    };
+    check_init_config_rc(ic, guard.cfg, rc, "PyInitConfig_AddModule(_fast_onepack)")?;
+
+    install_frozen_encodings(state)?;
+
+    let init_rc = unsafe { (ic.initialize)(guard.cfg) };
+    check_init_config_rc(ic, guard.cfg, init_rc, "Py_InitializeFromInitConfig")
+}
+
+macro_rules! init_legacy_pyconfig {
+    ($leg:expr, $cfg_ty:ty, $has_safe_path:tt, $prog_wide:expr, $home_wide:expr, $argv_ptrs:expr) => {{
+        let mut padded: PaddedConfig<$cfg_ty> = unsafe { std::mem::zeroed() };
+        let cfg_ptr = (&mut padded.cfg as *mut $cfg_ty).cast::<c_void>();
+        unsafe { ($leg.config_init_isolated)(cfg_ptr) };
+        let _guard = PyConfigGuard {
+            cfg: cfg_ptr,
+            clear: $leg.config_clear,
+        };
+
+        padded.cfg.site_import = 0;
+        padded.cfg.user_site_directory = 0;
+        padded.cfg.buffered_stdio = 0;
+        padded.cfg.write_bytecode = 0;
+        padded.cfg.isolated = 1;
+        padded.cfg.use_environment = 0;
+        padded.cfg.parse_argv = 0;
+        padded.cfg.configure_c_stdio = 0;
+        init_legacy_pyconfig!(@safe_path padded.cfg, $has_safe_path);
+
+        macro_rules! set_cfg_str {
+            ($field:ident, $wide:expr) => {
+                let status = unsafe {
+                    ($leg.config_set_string)(cfg_ptr, &mut padded.cfg.$field, $wide.as_ptr())
+                };
+                match check_py_status(status, concat!("PyConfig_SetString(", stringify!($field), ")"))? {
+                    InitOutcome::Ready => {}
+                    InitOutcome::Exit(code) => return Ok(InitOutcome::Exit(code)),
+                }
+            };
+        }
+
+        set_cfg_str!(program_name, $prog_wide);
+        set_cfg_str!(executable, $prog_wide);
+        set_cfg_str!(base_executable, $prog_wide);
+        set_cfg_str!(home, $home_wide);
+
+        let argv_status = unsafe {
+            ($leg.config_set_argv)(cfg_ptr, $argv_ptrs.len() as isize, $argv_ptrs.as_ptr())
+        };
+        match check_py_status(argv_status, "PyConfig_SetArgv")? {
+            InitOutcome::Ready => {}
+            InitOutcome::Exit(code) => return Ok(InitOutcome::Exit(code)),
+        }
+
+        let orig_argv_status = unsafe {
+            ($leg.config_set_wide_string_list)(
+                cfg_ptr,
+                &mut padded.cfg.orig_argv,
+                $argv_ptrs.len() as isize,
+                $argv_ptrs.as_mut_ptr(),
+            )
+        };
+        match check_py_status(orig_argv_status, "PyConfig_SetWideStringList(orig_argv)")? {
+            InitOutcome::Ready => {}
+            InitOutcome::Exit(code) => return Ok(InitOutcome::Exit(code)),
+        }
+
+        let init_status = unsafe { ($leg.initialize_from_config)(cfg_ptr) };
+        check_py_status(init_status, "Py_InitializeFromConfig")
+    }};
+    (@safe_path $cfg:expr, true) => {
+        $cfg.safe_path = 1;
+    };
+    (@safe_path $cfg:expr, false) => {};
+}
+
+/// Initialize CPython 3.10–3.13 (including 3.13t) via version-exact `PyPreConfig` + `PyConfig`.
+fn initialize_with_legacy_config(
+    leg: &LegacyInitApi,
+    state: &StubState,
+    major: u32,
+    minor: u32,
+) -> Result<InitOutcome, String> {
+    let mut pre: PyPreConfig = unsafe { std::mem::zeroed() };
+    unsafe { (leg.pre_init_isolated)(&mut pre) };
+    pre.utf8_mode = 1;
+    pre.isolated = 1;
+    pre.use_environment = 0;
+    pre.parse_argv = 0;
+    pre.configure_locale = 0;
+    pre.coerce_c_locale = 0;
+    match check_py_status(unsafe { (leg.pre_initialize)(&pre) }, "Py_PreInitialize")? {
+        InitOutcome::Ready => {}
+        InitOutcome::Exit(code) => return Ok(InitOutcome::Exit(code)),
+    }
+
+    let rc = unsafe {
+        (leg.import_append_inittab)(c"_fast_onepack".as_ptr(), Some(pyinit_fast_onepack))
+    };
+    if rc != 0 {
+        return Err("PyImport_AppendInittab failed".into());
+    }
+    install_frozen_encodings(state)?;
+
+    let prog_wide = to_wchar_vec(&state.exe_path);
+    let home_wide = to_wchar_vec(&state.runtime_dir);
+    let mut argv_wides: Vec<Vec<WChar>> = build_argv_strings(&state.exe_path)
+        .into_iter()
+        .map(|s| to_wchar_vec(&s))
+        .collect();
+    let mut argv_ptrs: Vec<*mut WChar> = argv_wides.iter_mut().map(|v| v.as_mut_ptr()).collect();
+
+    match (major, minor, state.is_freethreaded) {
+        (3, 10, _) => {
+            init_legacy_pyconfig!(leg, PyConfig310, false, prog_wide, home_wide, argv_ptrs)
+        }
+        (3, 11, _) => {
+            init_legacy_pyconfig!(leg, PyConfig311, true, prog_wide, home_wide, argv_ptrs)
+        }
+        (3, 12, _) => {
+            init_legacy_pyconfig!(leg, PyConfig312, true, prog_wide, home_wide, argv_ptrs)
+        }
+        (3, 13, false) => {
+            init_legacy_pyconfig!(leg, PyConfig313, true, prog_wide, home_wide, argv_ptrs)
+        }
+        (3, 13, true) => {
+            init_legacy_pyconfig!(leg, PyConfig313Ft, true, prog_wide, home_wide, argv_ptrs)
+        }
+        _ => Err(format!(
+            "unsupported CPython version {major}.{minor} without PyInitConfig"
+        )),
     }
 }
 
@@ -710,8 +1645,8 @@ fn is_bootstrap_frozen_module(name: &str, layout: FrozenLayout) -> bool {
 }
 
 /// Prepend `encodings` and `encodings.*` (plus `abc`, `codecs`, `io` on Python 3.10) raw marshaled
-/// bytecode into `PyImport_FrozenModules` so `Py_InitializeEx(0)` boots with ZERO `.py` files and
-/// ZERO `python3XX.zip` on disk.
+/// bytecode into `PyImport_FrozenModules` so interpreter initialization boots with ZERO `.py` files
+/// and ZERO `python3XX.zip` on disk.
 fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
     let (maj_s, min_s, _) = parse_version_parts(&state.reader.manifest.python_version);
     let major: u32 = maj_s.parse().unwrap_or(3);
@@ -728,11 +1663,11 @@ fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
         }
     }
 
-    let mut enc_entries: Vec<(&str, &ArchiveEntry)> = state
+    let mut enc_entries: Vec<(&str, usize)> = state
         .bytecode_map
         .iter()
         .filter(|(name, _)| is_bootstrap_frozen_module(name, layout))
-        .map(|(n, e)| (n.as_str(), e))
+        .map(|(n, &idx)| (n.as_str(), idx))
         .collect();
     enc_entries.sort_unstable_by_key(|(n, _)| *n);
 
@@ -740,20 +1675,22 @@ fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
     let mut blobs = Vec::with_capacity(enc_entries.len());
     let mut is_pkgs = Vec::with_capacity(enc_entries.len());
     {
-        let mut fh = state
-            .archive_file
+        let mut handle = state
+            .archive_handle
             .lock()
             .map_err(|_| "archive mutex poisoned".to_string())?;
-        for (mod_name, entry) in enc_entries {
+        let ArchiveHandle { file, decompressor } = &mut *handle;
+        for (mod_name, idx) in enc_entries {
+            let entry = &state.reader.manifest.entries[idx];
             let pyc = state
                 .reader
-                .read_entry_with_file(&mut fh, entry)
+                .read_entry_with_file_and_decompressor(file, entry, decompressor)
                 .map_err(|e| format!("failed to decompress bootstrap module {mod_name}: {e}"))?;
             if pyc.len() <= 16 {
                 return Err(format!("corrupt pyc for bootstrap module {mod_name}"));
             }
             names.push(CString::new(mod_name).map_err(|e| e.to_string())?);
-            blobs.push(pyc[16..].to_vec());
+            blobs.push(pyc);
             is_pkgs.push(c_int::from(entry.is_package));
         }
     }
@@ -777,10 +1714,11 @@ fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
                     .zip(storage._blobs.iter())
                     .zip(is_pkgs.iter())
                 {
-                    let raw_size = blob.len() as c_int;
+                    let raw_size = c_int::try_from(blob.len() - 16)
+                        .map_err(|_| "frozen module exceeds c_int size")?;
                     table.push(Frozen310 {
                         name: name.as_ptr(),
-                        code: blob.as_ptr(),
+                        code: blob.as_ptr().add(16),
                         size: if *is_pkg != 0 { -raw_size } else { raw_size },
                     });
                 }
@@ -808,10 +1746,12 @@ fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
                     .zip(storage._blobs.iter())
                     .zip(is_pkgs.iter())
                 {
+                    let raw_size = c_int::try_from(blob.len() - 16)
+                        .map_err(|_| "frozen module exceeds c_int size")?;
                     table.push(Frozen312 {
                         name: name.as_ptr(),
-                        code: blob.as_ptr(),
-                        size: blob.len() as c_int,
+                        code: blob.as_ptr().add(16),
+                        size: raw_size,
                         is_package: *is_pkg,
                         get_code: ptr::null_mut(),
                     });
@@ -842,10 +1782,12 @@ fn install_frozen_encodings(state: &StubState) -> Result<(), String> {
                     .zip(storage._blobs.iter())
                     .zip(is_pkgs.iter())
                 {
+                    let raw_size = c_int::try_from(blob.len() - 16)
+                        .map_err(|_| "frozen module exceeds c_int size")?;
                     table.push(Frozen313 {
                         name: name.as_ptr(),
-                        code: blob.as_ptr(),
-                        size: blob.len() as c_int,
+                        code: blob.as_ptr().add(16),
+                        size: raw_size,
                         is_package: *is_pkg,
                     });
                 }
@@ -891,36 +1833,37 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         .parent()
         .ok_or("cannot determine executable directory")?;
 
-    let (reader, archive_path, runtime_dir, site_dir) =
-        if let Some(reader) = ArchiveReader::try_open(&exe_path)? {
-            // Self-contained `--onefile`: extract minimal runtime DLLs/SOs and native/data site cache.
-            let cache_root = default_cache_root();
-            let rt_dir = cache_root
-                .join("runtime-cache")
-                .join(&reader.manifest.runtime_hash);
-            let st_dir = cache_root
-                .join("site-cache")
-                .join(&reader.manifest.extract_hash);
+    let (reader, archive_file, runtime_dir, site_dir) = if let Some((reader, archive_file)) =
+        ArchiveReader::try_open_with_file(&exe_path)?
+    {
+        // Self-contained `--onefile`: extract minimal runtime DLLs/SOs and native/data site cache.
+        let cache_root = default_cache_root();
+        let rt_dir = cache_root
+            .join("runtime-cache")
+            .join(&reader.manifest.runtime_hash);
+        let st_dir = cache_root
+            .join("site-cache")
+            .join(&reader.manifest.extract_hash);
 
-            reader.extract_matching_cached(&rt_dir, |e| e.kind == EntryKind::Runtime)?;
-            reader.extract_matching_cached(&st_dir, |e| {
-                matches!(e.kind, EntryKind::Native | EntryKind::Data)
-            })?;
+        reader.extract_matching_cached(&rt_dir, |e| e.kind == EntryKind::Runtime)?;
+        reader.extract_matching_cached(&st_dir, |e| {
+            matches!(e.kind, EntryKind::Native | EntryKind::Data)
+        })?;
 
-            (reader, exe_path.clone(), rt_dir, st_dir)
-        } else {
-            // `--onedir`: prefer `_internal/{runtime,site,app.fopk}`, falling back to legacy `exe_dir`.
-            let (fopk_path, rt_dir, st_dir) = resolve_onedir_layout(exe_dir);
-            let reader = ArchiveReader::open(&fopk_path).map_err(|e| {
-                format!(
-                    "failed to open sibling archive {}: {e}",
-                    fopk_path.display()
-                )
-            })?;
-            (reader, fopk_path, rt_dir, st_dir)
-        };
+        (reader, archive_file, rt_dir, st_dir)
+    } else {
+        // `--onedir`: prefer `_internal/{runtime,site,app.fopk}`, falling back to legacy `exe_dir`.
+        let (fopk_path, rt_dir, st_dir) = resolve_onedir_layout(exe_dir);
+        let (reader, archive_file) = ArchiveReader::open_with_file(&fopk_path).map_err(|e| {
+            format!(
+                "failed to open sibling archive {}: {e}",
+                fopk_path.display()
+            )
+        })?;
+        (reader, archive_file, rt_dir, st_dir)
+    };
 
-    // Strip stray host PYTHON* variables so the embedded interpreter runs cleanly isolated.
+    // Strip stray host PYTHON* variables so child non-frozen subprocesses run cleanly isolated.
     for (k, _) in std::env::vars_os() {
         if let Some(name) = k.to_str()
             && name.starts_with("PYTHON")
@@ -929,11 +1872,6 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 std::env::remove_var(&k);
             }
         }
-    }
-    unsafe {
-        std::env::set_var("PYTHONUTF8", "1");
-        std::env::set_var("PYTHONNOUSERSITE", "1");
-        std::env::set_var("PYTHONSAFEPATH", "1");
     }
 
     let is_mp_internal = std::env::args_os().any(|a| {
@@ -951,19 +1889,14 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let lib_path = find_libpython_path(&runtime_dir, &reader.manifest.python_version)?;
     let lib = load_libpython(&runtime_dir, &lib_path)?;
     let api = unsafe { load_api(&lib)? };
+    let init_config_api = unsafe { try_load_init_config_api(&lib)? };
 
-    // Disable `site.py`, user-site, and stdio buffering; enable UTF-8 mode.
-    set_optional_flag(&lib, b"Py_NoSiteFlag\0", 1);
-    set_optional_flag(&lib, b"Py_NoUserSiteDirectory\0", 1);
-    set_optional_flag(&lib, b"Py_UTF8Mode\0", 1);
-    set_optional_flag(&lib, b"Py_UnbufferedStdioFlag\0", 1);
-
-    let archive_file = File::open(&archive_path)?;
     let mut bytecode_map = HashMap::new();
     let mut index_tsv = String::new();
     let mut virtual_data_map = HashMap::new();
     let mut virtual_data_index = String::new();
-    for entry in &reader.manifest.entries {
+    let mut dll_dir_map: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, entry) in reader.manifest.entries.iter().enumerate() {
         if entry.kind == EntryKind::Bytecode
             && let Some(mod_name) = &entry.module_name
         {
@@ -975,14 +1908,25 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             index_tsv.push('\t');
             index_tsv.push_str(rel);
             index_tsv.push('\n');
-            bytecode_map.insert(mod_name.clone(), entry.clone());
+            bytecode_map.insert(mod_name.clone(), idx);
         } else if entry.kind == EntryKind::VirtualData {
             virtual_data_index.push_str(&entry.path);
             virtual_data_index.push('\n');
-            virtual_data_map.insert(entry.path.clone(), entry.clone());
+            virtual_data_map.insert(entry.path.clone(), idx);
+        } else if cfg!(windows)
+            && matches!(entry.kind, EntryKind::Native | EntryKind::Data)
+            && Path::new(&entry.path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            let rel_dir = entry.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            dll_dir_map
+                .entry(rel_dir.to_ascii_lowercase())
+                .or_insert_with(|| rel_dir.to_string());
         }
     }
-    let manifest_json = serde_json::to_string(&reader.manifest)?;
+    let dll_dirs: Vec<String> = dll_dir_map.into_values().collect();
+    let decompressor = EntryDecompressor::new()?;
 
     let (maj_s, min_s, ver_abi) = parse_version_parts(&reader.manifest.python_version);
     let major: u32 = maj_s.parse().unwrap_or(3);
@@ -992,12 +1936,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
 
     let _ = STATE.set(StubState {
         reader,
-        archive_file: Mutex::new(archive_file),
+        archive_handle: Mutex::new(ArchiveHandle {
+            file: archive_file,
+            decompressor,
+        }),
         bytecode_map,
         index_tsv,
         virtual_data_map,
         virtual_data_index,
-        manifest_json,
+        dll_dirs,
         exe_path: exe_path.to_string_lossy().into_owned(),
         site_dir: site_dir.to_string_lossy().into_owned(),
         runtime_dir: runtime_dir.to_string_lossy().into_owned(),
@@ -1008,33 +1955,21 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     });
     let state = STATE.get().unwrap();
 
-    // Register built-in Rust `_fast_onepack` importer module & frozen `encodings*` before init.
-    let rc = unsafe {
-        (state.api.py_import_append_inittab)(c"_fast_onepack".as_ptr(), Some(pyinit_fast_onepack))
-    };
-    if rc != 0 {
-        return Err("PyImport_AppendInittab failed".into());
-    }
-    install_frozen_encodings(state)?;
-
-    let prog_wide = to_wchar_vec(&state.exe_path);
-    let home_wide = to_wchar_vec(&state.runtime_dir);
-    let mut argv_wides: Vec<Vec<WChar>> = std::env::args_os()
-        .map(|a| to_wchar_vec(&a.to_string_lossy()))
-        .collect();
-    if argv_wides.is_empty() {
-        argv_wides.push(prog_wide.clone());
+    // Initialize CPython 3.14+ via PEP 741 `PyInitConfig`, or 3.10–3.13 via `PyPreConfig`/`PyConfig`.
+    let init_outcome = if let Some(ref ic) = init_config_api {
+        initialize_with_init_config(ic, state)?
     } else {
-        argv_wides[0] = prog_wide.clone();
+        let leg = unsafe { load_legacy_init_api(&lib)? };
+        initialize_with_legacy_config(&leg, state, major, minor)?
+    };
+    if let InitOutcome::Exit(code) = init_outcome {
+        splash::close_splash();
+        std::mem::forget(lib);
+        return Ok(code);
     }
-    let mut argv_ptrs: Vec<*mut WChar> = argv_wides.iter_mut().map(|v| v.as_mut_ptr()).collect();
 
     let boot_cstr = CString::new(EMBED_BOOT_PY)?;
     let run_rc = unsafe {
-        (state.api.py_set_program_name)(prog_wide.as_ptr());
-        (state.api.py_set_python_home)(home_wide.as_ptr());
-        (state.api.py_initialize_ex)(0);
-        (state.api.py_sys_set_argv_ex)(argv_ptrs.len() as c_int, argv_ptrs.as_mut_ptr(), 0);
         let r = (state.api.py_run_simple_string)(boot_cstr.as_ptr());
         let _ = (state.api.py_finalize_ex)();
         r
@@ -1130,6 +2065,150 @@ mod tests {
             assert_eq!(std::mem::offset_of!(PyModuleDefBaseFt, m_copy), 48);
 
             assert_eq!(std::mem::size_of::<PyModuleDefFt>(), 120);
+        }
+    }
+
+    #[test]
+    fn pyconfig_struct_layouts_match_cpython_abi() {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            assert_eq!(std::mem::size_of::<PyStatus>(), 32);
+            assert_eq!(std::mem::size_of::<PyWideStringList>(), 16);
+            assert_eq!(std::mem::size_of::<PyPreConfig>(), 44);
+            assert_eq!(
+                std::mem::offset_of!(PyPreConfig, legacy_windows_fs_encoding),
+                28
+            );
+            assert_eq!(std::mem::offset_of!(PyPreConfig, utf8_mode), 32);
+            assert_eq!(std::mem::offset_of!(PyPreConfig, allocator), 40);
+
+            assert_eq!(std::mem::size_of::<PyConfig310>(), 400);
+            assert_eq!(std::mem::offset_of!(PyConfig310, isolated), 4);
+            assert_eq!(std::mem::offset_of!(PyConfig310, use_environment), 8);
+            assert_eq!(
+                std::mem::offset_of!(PyConfig310, install_signal_handlers),
+                16
+            );
+            assert_eq!(std::mem::offset_of!(PyConfig310, hash_seed), 24);
+            assert_eq!(std::mem::offset_of!(PyConfig310, parse_argv), 80);
+            assert_eq!(std::mem::offset_of!(PyConfig310, orig_argv), 88);
+            assert_eq!(std::mem::offset_of!(PyConfig310, argv), 104);
+            assert_eq!(std::mem::offset_of!(PyConfig310, site_import), 152);
+            assert_eq!(std::mem::offset_of!(PyConfig310, write_bytecode), 180);
+            assert_eq!(std::mem::offset_of!(PyConfig310, user_site_directory), 192);
+            assert_eq!(std::mem::offset_of!(PyConfig310, configure_c_stdio), 196);
+            assert_eq!(std::mem::offset_of!(PyConfig310, buffered_stdio), 200);
+            assert_eq!(std::mem::offset_of!(PyConfig310, legacy_windows_stdio), 224);
+            assert_eq!(std::mem::offset_of!(PyConfig310, pathconfig_warnings), 240);
+            assert_eq!(std::mem::offset_of!(PyConfig310, program_name), 248);
+            assert_eq!(std::mem::offset_of!(PyConfig310, home), 264);
+            assert_eq!(
+                std::mem::offset_of!(PyConfig310, module_search_paths_set),
+                280
+            );
+            assert_eq!(std::mem::offset_of!(PyConfig310, module_search_paths), 288);
+            assert_eq!(std::mem::offset_of!(PyConfig310, executable), 304);
+            assert_eq!(std::mem::offset_of!(PyConfig310, base_executable), 312);
+            assert_eq!(std::mem::offset_of!(PyConfig310, _install_importlib), 384);
+            assert_eq!(std::mem::offset_of!(PyConfig310, _init_main), 388);
+            assert_eq!(
+                std::mem::offset_of!(PyConfig310, _isolated_interpreter),
+                392
+            );
+
+            assert_eq!(std::mem::size_of::<PyConfig311>(), 432);
+            assert_eq!(std::mem::offset_of!(PyConfig311, code_debug_ranges), 40);
+            assert_eq!(std::mem::offset_of!(PyConfig311, dump_refs_file), 56);
+            assert_eq!(std::mem::offset_of!(PyConfig311, parse_argv), 96);
+            assert_eq!(std::mem::offset_of!(PyConfig311, orig_argv), 104);
+            assert_eq!(std::mem::offset_of!(PyConfig311, argv), 120);
+            assert_eq!(std::mem::offset_of!(PyConfig311, site_import), 168);
+            assert_eq!(std::mem::offset_of!(PyConfig311, write_bytecode), 196);
+            assert_eq!(std::mem::offset_of!(PyConfig311, user_site_directory), 208);
+            assert_eq!(std::mem::offset_of!(PyConfig311, configure_c_stdio), 212);
+            assert_eq!(std::mem::offset_of!(PyConfig311, buffered_stdio), 216);
+            assert_eq!(std::mem::offset_of!(PyConfig311, legacy_windows_stdio), 240);
+            assert_eq!(std::mem::offset_of!(PyConfig311, use_frozen_modules), 256);
+            assert_eq!(std::mem::offset_of!(PyConfig311, safe_path), 260);
+            assert_eq!(std::mem::offset_of!(PyConfig311, program_name), 272);
+            assert_eq!(std::mem::offset_of!(PyConfig311, home), 288);
+            assert_eq!(std::mem::offset_of!(PyConfig311, stdlib_dir), 328);
+            assert_eq!(std::mem::offset_of!(PyConfig311, executable), 336);
+            assert_eq!(std::mem::offset_of!(PyConfig311, base_executable), 344);
+            assert_eq!(std::mem::offset_of!(PyConfig311, _install_importlib), 416);
+            assert_eq!(std::mem::offset_of!(PyConfig311, _init_main), 420);
+            assert_eq!(
+                std::mem::offset_of!(PyConfig311, _isolated_interpreter),
+                424
+            );
+            assert_eq!(std::mem::offset_of!(PyConfig311, _is_python_build), 428);
+
+            assert_eq!(std::mem::size_of::<PyConfig312>(), 432);
+            assert_eq!(std::mem::offset_of!(PyConfig312, perf_profiling), 36);
+            assert_eq!(std::mem::offset_of!(PyConfig312, import_time), 40);
+            assert_eq!(std::mem::offset_of!(PyConfig312, code_debug_ranges), 44);
+            assert_eq!(std::mem::offset_of!(PyConfig312, dump_refs_file), 56);
+            assert_eq!(std::mem::offset_of!(PyConfig312, int_max_str_digits), 264);
+            assert_eq!(std::mem::offset_of!(PyConfig312, pathconfig_warnings), 268);
+            assert_eq!(std::mem::offset_of!(PyConfig312, program_name), 272);
+            assert_eq!(std::mem::offset_of!(PyConfig312, _install_importlib), 416);
+            assert_eq!(std::mem::offset_of!(PyConfig312, _init_main), 420);
+            assert_eq!(std::mem::offset_of!(PyConfig312, _is_python_build), 424);
+
+            assert_eq!(std::mem::size_of::<PyConfig313>(), 448);
+            assert_eq!(std::mem::offset_of!(PyConfig313, cpu_count), 268);
+            assert_eq!(std::mem::offset_of!(PyConfig313, pathconfig_warnings), 272);
+            assert_eq!(std::mem::offset_of!(PyConfig313, program_name), 280);
+            assert_eq!(std::mem::offset_of!(PyConfig313, home), 296);
+            assert_eq!(
+                std::mem::offset_of!(PyConfig313, module_search_paths_set),
+                312
+            );
+            assert_eq!(std::mem::offset_of!(PyConfig313, module_search_paths), 320);
+            assert_eq!(std::mem::offset_of!(PyConfig313, stdlib_dir), 336);
+            assert_eq!(std::mem::offset_of!(PyConfig313, executable), 344);
+            assert_eq!(std::mem::offset_of!(PyConfig313, base_executable), 352);
+            assert_eq!(std::mem::offset_of!(PyConfig313, sys_path_0), 424);
+            assert_eq!(std::mem::offset_of!(PyConfig313, _install_importlib), 432);
+            assert_eq!(std::mem::offset_of!(PyConfig313, _init_main), 436);
+            assert_eq!(std::mem::offset_of!(PyConfig313, _is_python_build), 440);
+
+            assert_eq!(std::mem::size_of::<PyConfig313Ft>(), 448);
+            assert_eq!(std::mem::offset_of!(PyConfig313Ft, cpu_count), 268);
+            assert_eq!(std::mem::offset_of!(PyConfig313Ft, enable_gil), 272);
+            assert_eq!(
+                std::mem::offset_of!(PyConfig313Ft, pathconfig_warnings),
+                276
+            );
+            assert_eq!(std::mem::offset_of!(PyConfig313Ft, program_name), 280);
+            assert_eq!(std::mem::offset_of!(PyConfig313Ft, _install_importlib), 432);
+            assert_eq!(std::mem::offset_of!(PyConfig313Ft, _init_main), 436);
+            assert_eq!(std::mem::offset_of!(PyConfig313Ft, _is_python_build), 440);
+        }
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            assert_eq!(std::mem::size_of::<PyStatus>(), 32);
+            assert_eq!(std::mem::size_of::<PyWideStringList>(), 16);
+            assert_eq!(std::mem::size_of::<PyPreConfig>(), 40);
+        }
+    }
+
+    #[test]
+    fn no_deprecated_cpython_init_symbols_in_stub_source() {
+        let src = include_str!("lib.rs");
+        for sym in [
+            "Py_SetProgramName",
+            "Py_SetPythonHome",
+            "PySys_SetArgvEx",
+            "Py_UTF8Mode",
+            "Py_NoSiteFlag",
+            "Py_NoUserSiteDirectory",
+            "Py_UnbufferedStdioFlag",
+        ] {
+            assert!(
+                !src.contains(&format!("b\"{sym}")),
+                "unexpected deprecated symbol lookup: {sym}"
+            );
         }
     }
 

@@ -61,6 +61,25 @@ def _parse_virtual_data_index(text: str) -> tuple[set[str], dict[str, set[str]]]
 _VIRTUAL_DIST_CLASS = None
 
 
+def _normalize_dist_rel(dist_rel: str, filename: str) -> str | None:
+    if not filename:
+        return dist_rel
+    norm = filename.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
+        return None
+    parts: list[str] = []
+    for seg in norm.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+    return f"{dist_rel}/{'/'.join(parts)}" if parts else dist_rel
+
+
 def _get_virtual_dist_class():
     global _VIRTUAL_DIST_CLASS
     if _VIRTUAL_DIST_CLASS is not None:
@@ -74,11 +93,8 @@ def _get_virtual_dist_class():
             self._site_dir = site_dir
 
         def read_text(self, filename: str) -> str | None:
-            norm = filename.replace("\\", "/").lstrip("/") if filename else ""
-            while norm.startswith("./"):
-                norm = norm[2:]
-            rel = f"{self._dist_rel}/{norm}" if norm else self._dist_rel
-            if rel not in _VIRTUAL_DATA:
+            rel = _normalize_dist_rel(self._dist_rel, filename)
+            if rel is None or rel not in _VIRTUAL_DATA:
                 return None
             return _fast_onepack.read_data(rel).decode("utf-8", errors="replace")
 
@@ -158,7 +174,16 @@ class _VirtualTraversable:
     def __truediv__(self, other):
         return self.joinpath(other)
 
-    def open(self, mode: str = "r", *args, **kwargs):
+    def open(
+        self,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+        *args,
+        **kwargs,
+    ):
         if self._rel in _VIRTUAL_DATA:
             if any(ch in mode for ch in ("w", "a", "x", "+")):
                 raise OSError(f"read-only virtual archive entry: {self._rel}")
@@ -167,10 +192,24 @@ class _VirtualTraversable:
             bio = io.BytesIO(_fast_onepack.read_data(self._rel))
             if "b" in mode:
                 return bio
-            if not args:
-                kwargs.setdefault("encoding", "utf-8")
-            return io.TextIOWrapper(bio, *args, **kwargs)
-        return open(self._disk_path(), mode, *args, **kwargs)
+            if encoding is None:
+                encoding = "utf-8"
+            return io.TextIOWrapper(
+                bio,
+                encoding=encoding,
+                errors=errors,
+                newline=newline,
+            )
+        return open(
+            self._disk_path(),
+            mode,
+            buffering,
+            encoding,
+            errors,
+            newline,
+            *args,
+            **kwargs,
+        )
 
     def read_bytes(self) -> bytes:
         if self._rel in _VIRTUAL_DATA:
@@ -392,7 +431,6 @@ sys.meta_path.insert(0, FastOnepackFinder(_SITE_DIR, _MODULES))
 
 # 2. Now all stdlib modules load transparently from `FOPK` via Rust `zstd`.
 import importlib  # noqa: E402
-import json  # noqa: E402
 import multiprocessing  # noqa: E402
 import os  # noqa: E402
 import runpy  # noqa: E402
@@ -529,15 +567,22 @@ def _register_windows_dll_dirs(site_dir: str, runtime_dir: str) -> None:
                 pass
     if not os.path.isdir(site_dir):
         return
-    seen = set()
-    for root, _dirs, files in os.walk(site_dir):
-        if any(name.lower().endswith(".dll") for name in files):
-            if root not in seen:
-                seen.add(root)
-                try:
-                    os.add_dll_directory(root)
-                except OSError:
-                    pass
+    seen: set[str] = set()
+    candidates = [site_dir]
+    for rel in _fast_onepack.dll_dirs():
+        candidates.append(_join(site_dir, rel) if rel else site_dir)
+    pywin32_dir = os.path.join(site_dir, "pywin32_system32")
+    if os.path.isdir(pywin32_dir):
+        candidates.append(pywin32_dir)
+    for root in candidates:
+        key = os.path.normcase(root)
+        if key in seen or not os.path.isdir(root):
+            continue
+        seen.add(key)
+        try:
+            os.add_dll_directory(root)
+        except OSError:
+            pass
 
 
 def _parse_uvicorn_options(argv: list[str], default_host: str, default_port: int) -> dict:
@@ -680,20 +725,17 @@ def _main() -> None:
     if _maybe_run_internal_multiprocessing(sys.argv[1:]):
         return
 
-    manifest = json.loads(_fast_onepack.manifest_json())
-    entry_kind = manifest.get("entry_kind", "asgi")
-    entry = manifest["entry"]
+    entry_kind, entry, default_opts, default_host, default_port = _fast_onepack.entry_info()
 
     if os.environ.get("FAST_ONEPACK_VERIFY") == "1":
         _verify_entrypoint(entry_kind, entry)
         return
 
     if entry_kind == "asgi":
-        default_opts = list(manifest.get("uvicorn_options") or [])
         uvicorn_kwargs = _parse_uvicorn_options(
-            default_opts + sys.argv[1:],
-            manifest.get("default_host", "127.0.0.1"),
-            int(manifest.get("default_port", 8000)),
+            list(default_opts) + sys.argv[1:],
+            default_host,
+            int(default_port),
         )
         workers = int(uvicorn_kwargs.get("workers", 1))
         import uvicorn

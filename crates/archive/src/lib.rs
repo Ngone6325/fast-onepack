@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-/// Archive trailer magic bytes (version 1).
+/// Archive trailer magic bytes (version 1, uncompressed JSON manifest).
 pub const FOOTER_MAGIC: &[u8; 8] = b"FOPK\x01\x00\x00\x00";
+/// Archive trailer magic bytes (version 1, zstd-compressed JSON manifest flag).
+pub const FOOTER_MAGIC_ZSTD: &[u8; 8] = b"FOPK\x01\x01\x00\x00";
 /// Fixed archive footer size in bytes.
 pub const FOOTER_LEN: u64 = 32;
-/// Shared `sitecustomize.py` hook enabling in-memory `.pyc` imports in parent & spawned workers.
-pub const SITECUSTOMIZE_PY: &str = include_str!("sitecustomize.py");
+/// Hard ceiling on decompressed manifest JSON size to guard against corrupt/hostile frames.
+const MAX_MANIFEST_BYTES: u64 = 128 * 1024 * 1024;
 /// Minimum payload size worth compressing.
 const MIN_COMPRESS_LEN: usize = 64;
 /// Default zstd compression level (fast build + strong ratio).
@@ -71,28 +73,6 @@ fn zstd_worker_cap(zstd_level: i32) -> usize {
         DEFAULT_ZSTD_THREADS
     };
     cpus.min(max_threads)
-}
-
-/// Idempotently write `sitecustomize.py` into `site_dir` (skips write if identical content exists).
-pub fn ensure_sitecustomize(site_dir: &Path) -> Result<PathBuf> {
-    let path = site_dir.join("sitecustomize.py");
-    if let Ok(existing) = fs::read_to_string(&path)
-        && existing == SITECUSTOMIZE_PY
-    {
-        return Ok(path);
-    }
-    fs::create_dir_all(site_dir)?;
-    // Atomic write-then-rename prevents partial reads under concurrent cold launches.
-    let tmp = site_dir.join(format!("sitecustomize.py.tmp-{}", std::process::id()));
-    fs::write(&tmp, SITECUSTOMIZE_PY)?;
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(err.into());
-    }
-    Ok(path)
 }
 
 #[derive(Debug, Error)]
@@ -310,13 +290,14 @@ pub fn write_archive(
     }
 
     manifest_template.entries = final_entries;
-    let manifest_bytes = serde_json::to_vec(&manifest_template)?;
+    let raw_manifest = serde_json::to_vec(&manifest_template)?;
+    let (footer_magic, manifest_bytes) = encode_manifest_bytes(&raw_manifest, zstd_level);
     let manifest_offset = archive_start_offset + rel_offset;
     let manifest_len = manifest_bytes.len() as u64;
     out.write_all(&manifest_bytes)?;
 
     let mut footer = [0u8; 32];
-    footer[0..8].copy_from_slice(FOOTER_MAGIC);
+    footer[0..8].copy_from_slice(footer_magic);
     footer[8..16].copy_from_slice(&archive_start_offset.to_le_bytes());
     footer[16..24].copy_from_slice(&manifest_offset.to_le_bytes());
     footer[24..32].copy_from_slice(&manifest_len.to_le_bytes());
@@ -430,6 +411,22 @@ fn hash_items(items: &[(&str, &[u8; 32], bool, Option<&str>)]) -> String {
     hex::encode(&full[..8])
 }
 
+/// Reusable zstd decompression context and read scratch buffer for sequential archive reads.
+pub struct EntryDecompressor {
+    zstd: zstd::bulk::Decompressor<'static>,
+    scratch: Vec<u8>,
+}
+
+impl EntryDecompressor {
+    /// Allocate a reusable `ZSTD_DCtx` and scratch buffer.
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            zstd: zstd::bulk::Decompressor::new()?,
+            scratch: Vec::new(),
+        })
+    }
+}
+
 /// Reader for standalone `.fopk` archives and self-contained `--onefile` executables.
 #[derive(Debug)]
 pub struct ArchiveReader {
@@ -439,8 +436,9 @@ pub struct ArchiveReader {
 }
 
 impl ArchiveReader {
-    /// Open an FOPK archive if the file ends with a valid footer, otherwise return `Ok(None)`.
-    pub fn try_open(path: &Path) -> Result<Option<Self>> {
+    /// Open an FOPK archive if the file ends with a valid footer, returning the open read handle
+    /// alongside the reader so callers avoid opening the file a second time.
+    pub fn try_open_with_file(path: &Path) -> Result<Option<(Self, File)>> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         if file_len < FOOTER_LEN {
@@ -449,9 +447,14 @@ impl ArchiveReader {
         file.seek(SeekFrom::End(-(FOOTER_LEN as i64)))?;
         let mut footer = [0u8; 32];
         file.read_exact(&mut footer)?;
-        if &footer[0..8] != FOOTER_MAGIC {
+        let magic = &footer[0..8];
+        let manifest_is_zstd = if magic == FOOTER_MAGIC {
+            false
+        } else if magic == FOOTER_MAGIC_ZSTD {
+            true
+        } else {
             return Ok(None);
-        }
+        };
         let archive_start_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
         let manifest_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap());
         let manifest_len = u64::from_le_bytes(footer[24..32].try_into().unwrap());
@@ -467,12 +470,30 @@ impl ArchiveReader {
         file.seek(SeekFrom::Start(manifest_offset))?;
         let mut buf = vec![0u8; manifest_len as usize];
         file.read_exact(&mut buf)?;
-        let manifest: Manifest = serde_json::from_slice(&buf)?;
-        Ok(Some(Self {
-            path: path.to_path_buf(),
-            archive_start_offset,
-            manifest,
-        }))
+        let json_bytes = if manifest_is_zstd {
+            decode_zstd_manifest(&buf)?
+        } else {
+            buf
+        };
+        let manifest: Manifest = serde_json::from_slice(&json_bytes)?;
+        Ok(Some((
+            Self {
+                path: path.to_path_buf(),
+                archive_start_offset,
+                manifest,
+            },
+            file,
+        )))
+    }
+
+    /// Open an FOPK archive if the file ends with a valid footer, otherwise return `Ok(None)`.
+    pub fn try_open(path: &Path) -> Result<Option<Self>> {
+        Ok(Self::try_open_with_file(path)?.map(|(reader, _)| reader))
+    }
+
+    /// Open an FOPK archive and return its open read handle alongside the reader.
+    pub fn open_with_file(path: &Path) -> Result<(Self, File)> {
+        Self::try_open_with_file(path)?.ok_or(ArchiveError::InvalidFooter)
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -503,6 +524,39 @@ impl ArchiveReader {
         let mut comp = vec![0u8; entry.compressed_len as usize];
         file.read_exact(&mut comp)?;
         decompress_entry(entry, &comp)
+    }
+
+    /// Read and decompress a single entry reusing a caller-owned file handle, zstd `DCtx`, and
+    /// compressed-input scratch buffer.
+    pub fn read_entry_with_file_and_decompressor(
+        &self,
+        file: &mut File,
+        entry: &ArchiveEntry,
+        dec: &mut EntryDecompressor,
+    ) -> Result<Vec<u8>> {
+        let abs_offset = self
+            .archive_start_offset
+            .checked_add(entry.offset)
+            .ok_or_else(|| ArchiveError::CorruptLayout("entry offset overflow".into()))?;
+        file.seek(SeekFrom::Start(abs_offset))?;
+        let comp_len = usize::try_from(entry.compressed_len)
+            .map_err(|_| ArchiveError::CorruptLayout("entry size exceeds address space".into()))?;
+        dec.scratch.resize(comp_len, 0);
+        file.read_exact(&mut dec.scratch)?;
+        match entry.codec {
+            Codec::Raw => Ok(dec.scratch.clone()),
+            Codec::Zstd => {
+                let capacity = usize::try_from(entry.uncompressed_len).map_err(|_| {
+                    ArchiveError::CorruptLayout("entry size exceeds address space".into())
+                })?;
+                dec.zstd
+                    .decompress(&dec.scratch, capacity.max(1))
+                    .map_err(|e| {
+                        ArchiveError::CorruptLayout(format!("zstd error on {}: {e}", entry.path))
+                    })
+            }
+            Codec::Zlib => decompress_entry(entry, &dec.scratch),
+        }
     }
 
     /// Extract all entries matching `predicate` into `dest_dir` using parallel decompression
@@ -631,6 +685,32 @@ impl ArchiveReader {
         }
         Ok(true)
     }
+}
+
+fn encode_manifest_bytes(raw_json: &[u8], zstd_level: i32) -> (&'static [u8; 8], Vec<u8>) {
+    if raw_json.len() >= MIN_COMPRESS_LEN
+        && let Ok(comp) = compress_zstd(raw_json, zstd_level)
+        && comp.len() < raw_json.len()
+    {
+        return (FOOTER_MAGIC_ZSTD, comp);
+    }
+    (FOOTER_MAGIC, raw_json.to_vec())
+}
+
+fn decode_zstd_manifest(comp: &[u8]) -> Result<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(io::Cursor::new(comp))
+        .map_err(|e| ArchiveError::CorruptLayout(format!("zstd manifest init failed: {e}")))?;
+    let mut out = Vec::new();
+    decoder
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| ArchiveError::CorruptLayout(format!("zstd manifest decode failed: {e}")))?;
+    if out.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(ArchiveError::CorruptLayout(
+            "decompressed manifest exceeds size limit".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 fn decompress_entry(entry: &ArchiveEntry, comp: &[u8]) -> Result<Vec<u8>> {
@@ -1147,12 +1227,76 @@ mod tests {
     }
 
     #[test]
-    fn ensure_sitecustomize_is_idempotent() {
-        let tmp = temp_dir("sitecustomize");
-        let p1 = ensure_sitecustomize(&tmp).unwrap();
-        assert_eq!(fs::read_to_string(&p1).unwrap(), SITECUSTOMIZE_PY);
-        let p2 = ensure_sitecustomize(&tmp).unwrap();
-        assert_eq!(p1, p2);
+    fn reads_both_compressed_and_legacy_uncompressed_manifests() {
+        let tmp = temp_dir("manifest-compat");
+        let compressed_path = tmp.join("compressed.fopk");
+        let legacy_path = tmp.join("legacy.fopk");
+
+        let inputs: Vec<InputEntry> = (0..12)
+            .map(|i| InputEntry {
+                path: format!("pkg/module_{i}.pyc"),
+                kind: EntryKind::Bytecode,
+                codec_hint: Codec::Raw,
+                source: InputSource::Bytes(format!("payload-{i}").into_bytes()),
+                executable: false,
+                module_name: Some(format!("pkg.module_{i}")),
+                is_package: false,
+                rel_py_path: Some(format!("pkg/module_{i}.py")),
+            })
+            .collect();
+
+        let written = write_archive(&compressed_path, None, sample_manifest(), inputs, 3).unwrap();
+        let file_bytes = fs::read(&compressed_path).unwrap();
+        let footer = &file_bytes[file_bytes.len() - FOOTER_LEN as usize..];
+        assert_eq!(&footer[0..8], FOOTER_MAGIC_ZSTD);
+        let manifest_len = u64::from_le_bytes(footer[24..32].try_into().unwrap());
+        let raw_json = serde_json::to_vec(&written).unwrap();
+        assert!(
+            manifest_len < raw_json.len() as u64,
+            "expected compressed manifest ({manifest_len}) < raw JSON ({})",
+            raw_json.len()
+        );
+
+        let reader = ArchiveReader::open(&compressed_path).unwrap();
+        assert_eq!(reader.manifest.entries.len(), 12);
+        assert_eq!(reader.manifest.app_name, "demo");
+        assert_eq!(
+            reader.read_entry(&reader.manifest.entries[0]).unwrap(),
+            b"payload-0"
+        );
+
+        // Write a legacy uncompressed FOPK v1 archive using `FOOTER_MAGIC`.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&raw_json);
+        let mut legacy_footer = [0u8; 32];
+        legacy_footer[0..8].copy_from_slice(FOOTER_MAGIC);
+        legacy_footer[8..16].copy_from_slice(&0u64.to_le_bytes());
+        legacy_footer[16..24].copy_from_slice(&0u64.to_le_bytes());
+        legacy_footer[24..32].copy_from_slice(&(raw_json.len() as u64).to_le_bytes());
+        legacy.extend_from_slice(&legacy_footer);
+        fs::write(&legacy_path, &legacy).unwrap();
+
+        let legacy_reader = ArchiveReader::open(&legacy_path).unwrap();
+        assert_eq!(legacy_reader.manifest.entries.len(), 12);
+        assert_eq!(legacy_reader.manifest.runtime_hash, written.runtime_hash);
+
+        // Corrupt zstd manifest must fail with CorruptLayout rather than panic or silently succeed.
+        let bad_zstd = tmp.join("bad_zstd.fopk");
+        let junk = b"not-a-valid-zstd-frame";
+        let mut bad = Vec::new();
+        bad.extend_from_slice(junk);
+        let mut bad_footer = [0u8; 32];
+        bad_footer[0..8].copy_from_slice(FOOTER_MAGIC_ZSTD);
+        bad_footer[8..16].copy_from_slice(&0u64.to_le_bytes());
+        bad_footer[16..24].copy_from_slice(&0u64.to_le_bytes());
+        bad_footer[24..32].copy_from_slice(&(junk.len() as u64).to_le_bytes());
+        bad.extend_from_slice(&bad_footer);
+        fs::write(&bad_zstd, &bad).unwrap();
+        assert!(matches!(
+            ArchiveReader::open(&bad_zstd),
+            Err(ArchiveError::CorruptLayout(_))
+        ));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

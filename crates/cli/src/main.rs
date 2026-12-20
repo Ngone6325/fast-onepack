@@ -1001,6 +1001,7 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
 
 const GLIBC_WARN_BASELINE: (u32, u32, u32) = (2, 28, 0);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+const VERIFY_OK_MARKER: &str = "[fast-onepack-verify] ok:";
 
 #[derive(Debug, Default)]
 struct VcredistResolution {
@@ -1253,10 +1254,38 @@ fn verify_built_executable(exe_path: &Path) -> Result<()> {
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
 
-    match status {
-        Some(s) if s.success() => Ok(()),
-        Some(s) => bail!(
-            "--verify failed with {s} for {}\nstdout:\n{}\nstderr:\n{}",
+    let (success, status_desc) = match status {
+        Some(s) => (Some(s.success()), s.to_string()),
+        None => (None, String::new()),
+    };
+    check_verify_output(exe_path, success, &status_desc, &stdout, &stderr)
+}
+
+fn check_verify_output(
+    exe_path: &Path,
+    success: Option<bool>,
+    status_desc: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<()> {
+    match success {
+        Some(true) => {
+            if stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(VERIFY_OK_MARKER))
+            {
+                Ok(())
+            } else {
+                bail!(
+                    "--verify exited 0 without '{VERIFY_OK_MARKER}' marker for {}\nstdout:\n{}\nstderr:\n{}",
+                    exe_path.display(),
+                    stdout.trim_end(),
+                    stderr.trim_end()
+                )
+            }
+        }
+        Some(false) => bail!(
+            "--verify failed with {status_desc} for {}\nstdout:\n{}\nstderr:\n{}",
             exe_path.display(),
             stdout.trim_end(),
             stderr.trim_end()
@@ -1875,5 +1904,50 @@ mod tests {
         assert_eq!(format_glibc_version((2, 17, 0)), "GLIBC_2.17");
         assert_eq!(format_glibc_version((2, 28, 0)), "GLIBC_2.28");
         assert_eq!(format_glibc_version((2, 3, 4)), "GLIBC_2.3.4");
+    }
+
+    #[test]
+    fn check_verify_output_requires_exit_zero_and_ok_marker() {
+        let exe = Path::new("app.exe");
+        assert!(
+            check_verify_output(
+                exe,
+                Some(true),
+                "exit code: 0",
+                "[fast-onepack-verify] ok: script app\r\n",
+                "",
+            )
+            .is_ok()
+        );
+        assert!(
+            check_verify_output(
+                exe,
+                Some(true),
+                "exit code: 0",
+                "app printed something\n  [fast-onepack-verify] ok: asgi app:app\n",
+                "",
+            )
+            .is_ok()
+        );
+        let missing = check_verify_output(exe, Some(true), "exit code: 0", "silent exit\n", "");
+        assert!(missing.unwrap_err().to_string().contains(VERIFY_OK_MARKER));
+        let mid_line = check_verify_output(
+            exe,
+            Some(true),
+            "exit code: 0",
+            "log: [fast-onepack-verify] ok: fake\n",
+            "",
+        );
+        assert!(mid_line.is_err());
+        let failed = check_verify_output(
+            exe,
+            Some(false),
+            "exit code: 1",
+            "[fast-onepack-verify] ok: script app\n",
+            "boom",
+        );
+        assert!(failed.unwrap_err().to_string().contains("exit code: 1"));
+        let timed_out = check_verify_output(exe, None, "", "", "");
+        assert!(timed_out.unwrap_err().to_string().contains("timed out"));
     }
 }

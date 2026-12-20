@@ -2,18 +2,19 @@
 
 **English** | [简体中文](README_CN.md)
 
-Fast Rust-powered general Python packager for **desktop GUIs (Tkinter, CustomTkinter, PySide6, PyQt6)**, **web/cloud backends (FastAPI, Flask, Django, boto3, SQLAlchemy, psycopg, asyncpg)**, **data/CV apps (NumPy, pandas, SciPy, Matplotlib, OpenCV, Pillow)**, and **scripts/CLIs** on **Windows, Linux, and macOS**. Embeds `libpython` in-process via `libloading` with zero `python.exe`, zero `python3XX.zip`, zero app/stdlib `.py`/`.pyc` on disk, in-memory `dist-info`/`tzdata`, `fast-onepack.toml` / `pyproject.toml` config, 30 built-in rules, automatic `astral-sh/python-build-standalone` fetching, parallel `zstd` compression, and a built-in Rust `_fast_onepack` importer (including `--multiprocessing-fork` for `uvicorn --workers N`).
+Fast Rust-powered general Python packager for **desktop GUIs (Tkinter, CustomTkinter, PySide6, PyQt6)**, **web/cloud backends (FastAPI, Flask, Django, boto3, SQLAlchemy, psycopg, asyncpg)**, **data/CV apps (NumPy, pandas, SciPy, Matplotlib, OpenCV, Pillow)**, and **scripts/CLIs** on **Windows, Linux, and macOS**. Embeds `libpython` in-process via `libloading` (`PyInitConfig` on `3.14+`, `PyPreConfig`/`PyConfig` on `3.10`–`3.13`) with zero `python.exe`, zero `python3XX.zip`, zero app/stdlib `.py`/`.pyc` on disk, in-memory `dist-info`/`tzdata`, `fast-onepack.toml` / `pyproject.toml` config, 30 built-in rules, automatic `astral-sh/python-build-standalone` fetching, parallel `zstd` compression, `zstd`-compressed `FOPK` manifests, and a built-in Rust `_fast_onepack` importer (including `--multiprocessing-fork` for `uvicorn --workers N`).
 
 ## Supported Python Versions
 
 - **Standard (GIL)**: Python **`3.10`–`3.15`** (`3.10` automatically resolves from PBS fallback tag `20261009` since PBS dropped `3.10` after that release, freezing `abc`/`codecs`/`io` alongside `encodings*` for zero-file boot and falling back to `_VirtualResourceReader` where `importlib.resources.readers` is absent).
 - **Free-threaded (no-GIL)**: Python **`3.14t`** and **`3.15t`** (isolated cache dirs and `python3XXt` / `libpython3.XXt` resolution, `--venv` auto-detection via `Py_GIL_DISABLED`, `Py_GIL_DISABLED` `PyModuleDef` ABI layout, and `PyUnstable_Module_SetGIL` keeping `sys._is_gil_enabled() == False`).
+- **Embedding ABI & CI matrix (`v0.4.0+`)**: Initializes `3.14+` (incl. `3.14t`/`3.15t`) via opaque PEP 741 `PyInitConfig` (`PyInitConfig_AddModule`, `Py_InitializeFromInitConfig`) and `3.10`–`3.13` via `PyPreConfig`/`PyConfig` (`Py_PreInitialize`, `Py_InitializeFromConfig`) with zero deprecated global init APIs (`Py_SetProgramName`, `Py_SetPythonHome`, `PySys_SetArgvEx`, `Py_UTF8Mode`, `Py_NoSiteFlag`, `Py_NoUserSiteDirectory`, `Py_UnbufferedStdioFlag`). Tested across a **20-job** CI matrix (`rust`, `smoke` on `3.11`–`3.13`, and `smoke-py-versions` on `3.10`/`3.14`/`3.15`/`3.14t`/`3.15t`) covering Windows, Linux x64, Linux ARM64, and macOS ARM64.
 
 ## Workspace Layout
 
 ```text
 crates/
-├── archive/   # FOPK indexed archive + parallel zstd/zlib + SHA-256 cached extraction
+├── archive/   # FOPK indexed archive (zstd-compressed manifest) + parallel zstd/zlib + SHA-256 cached extraction
 ├── runtime/   # Auto downloader, SHA256SUMS verifier, cache, and import-aware trimmer for python-build-standalone
 ├── analyzer/  # Parallel Python import scanner + TOML declarative rules + PE/ELF/Mach-O dep inspector (goblin)
 ├── stub/      # Embedded-CPython Rust launchers: console (`fast-onepack-stub`) & Windows GUI (`fast-onepack-stubw`)
@@ -66,7 +67,8 @@ fast-onepack inspect dist/demo-api.exe
 
 - **Rules (30 built-in)**: `tkinter`, `customtkinter`, `pyside6`, `pyqt6`, `pillow`, `requests`, `certifi`, `numpy`, `pandas`, `scipy`, `matplotlib`, `opencv` (`cv2`), `boto3`, `flask`, `django`, `sqlalchemy`, `psycopg`, `asyncpg`, `greenlet`, `tzdata`, `cryptography`, `pywin32`, `fastapi`, `starlette`, `pydantic`, `uvicorn`, `anyio`, `httptools`, `fast_logd`, `fast_gmssld`.
 - **Native sibling `*.libs/` directories & source assets**: Rules support `include_libs_dirs` (case-insensitive matching), bundling delvewheel/auditwheel directories such as `numpy.libs/`, `pandas.libs/`, `scipy.libs/`, `pillow.libs/`, `cryptography.libs/`, `opencv_*python*.libs/`, and `psycopg_binary.libs/` alongside package data while trimming test/header/dev assets. Rules also support `include_source_assets` to keep required `.py` loader configs on disk (e.g. `cv2/config.py`, `cv2/config-*.py`), paired with a `sys.OpenCV_LOADER` guard in `FastOnepackFinder.find_spec` so `cv2` loads its native extension cleanly.
-- **`importlib.resources` & virtual metadata/tzdata**: By default (`virtual_data = true`), `*.dist-info/` and `tzdata/` files are packed inside `FOPK` as `virtual_data` entries and served in-memory via `_fast_onepack.read_data` (`importlib.metadata` and `importlib.resources.files()` / `zoneinfo`) with zero disk extraction in both `--onefile` and `--onedir`. Native libraries, `certifi/cacert.pem`, and `--add-data` files stay on disk so C APIs like `certifi.where()` keep working via `FileReader` / mixed disk fallback.
+- **Compact `FOPK` manifests, generic `.pth`, and startup path**: Manifest JSON is `zstd`-compressed (`FOPK\x01\x01\x00\x00`, backward-compatible with legacy uncompressed `FOPK\x01\x00\x00\x00`), shrinking manifest bytes by **86.2%–89.7%** on current bundles. Site directories are scanned via a generic `.pth` parser (skips blanks, `#` comments, executable `import` lines, absolute paths, and `..` escapes; deduplicates relative dirs). Startup avoids pre-app `json` imports and full manifest round-trips (exposing entry metadata via `_fast_onepack.entry_info()`), reuses a single `zstd` `Decompressor` across frozen bootstrap and imports, and derives Windows `add_dll_directory` targets from manifest `.dll` entries instead of walking `site/`.
+- **`importlib.resources` & virtual metadata/tzdata**: By default (`virtual_data = true`), `*.dist-info/` and `tzdata/` files are packed inside `FOPK` as `virtual_data` entries and served in-memory via `_fast_onepack.read_data` (`importlib.metadata` and `importlib.resources.files()` / `zoneinfo`) with zero disk extraction in both `--onefile` and `--onedir` (e.g. on `nuitka-fastapi-bench`: `onedir` drops from `930` to **`75` files**, and `onefile` `site-cache` extracts **`45` files**). Native libraries, `certifi/cacert.pem`, and `--add-data` files stay on disk so C APIs like `certifi.where()` keep working via `FileReader` / mixed disk fallback.
 - **Consolidated `--mode onedir` layout**: Writes `<app>.exe` (and any `--extra-bin`) alongside `_internal/{runtime,site,app.fopk}` (`Contents/MacOS/_internal/` on macOS `.app` bundles), while the stub remains backward-compatible with the legacy flat `exe_dir/{runtime,site,app.fopk}` layout when `_internal/app.fopk` is absent.
 
 ## Key Flags
@@ -83,13 +85,13 @@ fast-onepack inspect dist/demo-api.exe
 - `--entry-kind`: Auto-detected (`asgi` if `--entry` contains `:`, otherwise `script`). Can still be forced to `asgi`, `script`, or `module`.
 - `--keep-all-stdlib`: Disable import-graph stdlib `.pyc` pruning and granular native/GUI library pruning (`sqlite3`, `xml`/`pyexpat`, `tkinter`/Tcl/Tk, `tix8.4.3`, `OpenSSL`/`_hashlib`, `unicodedata`, `_decimal`, `_lzma`/`_bz2`, `_ctypes`/`libffi`).
 - `--keep-tix`: Retain Tcl `tix8.4.3` widgets when bundling `tkinter` (pruned by default; removes the last stray `.py` `WmDefault.py` in Tkinter `onedir`).
-- `--small`: Optimize output for smallest size (defaults `--zstd-level` to `19` when omitted; explicit `--zstd-level` overrides it).
+- `--small`: Optimize output for smallest size (defaults `--zstd-level` to `19` when omitted; explicit `--zstd-level` overrides it; reuses TLS compressors so a `nuitka-fastapi-bench` `--small` build peaks at **`158.32 MiB`** self working set).
 - `--keep-all-qt`: Disable on-demand `goblin` dependency-closure pruning of `PySide6` / `PyQt6`.
 - `--keep-translations`: Retain Qt `translations/*.qm` files when pruning `PySide6` / `PyQt6`.
 - `--keep-opengl-sw`: Retain software OpenGL fallback (`opengl32sw.dll`) when pruning `PySide6` / `PyQt6`.
 - `--no-virtual-data` (config `virtual_data = false`): Extract `*.dist-info/` and `tzdata/` files to disk instead of packing them in-memory as `virtual_data` archive entries (virtual data is enabled by default).
 - `--no-bundle-vcredist` (config `bundle_vcredist = false`): Disable automatic fallback bundling of missing MSVC++ redistributable DLLs (`msvcp140*.dll`, `concrt140.dll`, etc.) on Windows targets (enabled by default; skips DLLs already present in runtime/assets, searches `site-packages` subdirs then host `System32` when `target == host`).
-- `--verify` (config `verify = true`): Run a post-build self-check executing the built binary with `FAST_ONEPACK_VERIFY=1` against a temporary `FAST_ONEPACK_CACHE_DIR` (30s timeout, splash skipped) to confirm entrypoint import and ASGI attribute resolution without starting uvicorn or GUI event loops; skipped on cross-target builds.
+- `--verify` (config `verify = true`): Run a post-build self-check executing the built binary with `FAST_ONEPACK_VERIFY=1` against a temporary `FAST_ONEPACK_CACHE_DIR` (30s timeout, splash skipped), requiring both exit code `0` and a stdout line starting with `[fast-onepack-verify] ok:` to confirm entrypoint import and ASGI attribute resolution without starting uvicorn or GUI event loops; skipped on cross-target builds.
 - **Linux `GLIBC` compatibility check**: On Linux targets, `fast-onepack build` automatically scans native `.so` assets' `SHT_GNU_VERNEED` entries for the highest required `GLIBC_X.Y(.Z)` version and warns when it exceeds `GLIBC_2.28` (RHEL 8/CentOS 8/Debian 10 baseline).
 - `--extra-bin PATH`: Copy companion executables beside the output binary.
 
@@ -121,6 +123,19 @@ Prunes unused stdlib `.pyc` bytecode (keeping boot modules, all `encodings.*`, a
 | Tkinter `onedir` | 32.76 MiB (`1/0/0`) | **18.78 MiB** (**`0/0/0`**) | — | 222 / 529 | 1.01s |
 | PySide6 `onefile` | 31.61 MiB | **26.44 MiB** (-16.4%) | **22.13 MiB** (-30.0%) | 256 / 515 | 0.43s / 4.05s |
 | FastAPI `onefile` | 15.26 MiB | **13.54 MiB** (-11.2%) | **11.65 MiB** (-23.6%) | 344 / 515 | 1.26s / 3.21s |
+
+### Compact `FOPK` Manifest & `virtual_data` Layout (Windows 11 x64, Python 3.12.16)
+
+Measured on rebuilt binaries with `FOPK\x01\x01\x00\x00` (`zstd`-compressed manifest), `virtual_data = true`, and consolidated `_internal/` `onedir` layout:
+
+| Bundle | Mode | Size | Build | Manifest (raw → packed) | `onedir` Files |
+|---|---|---:|---:|---:|---:|
+| `tk-demo.exe` | `onefile --windowed --small` | **7.26 MiB** | 2.37s | `186,102 B` → `19,144 B` (-89.7%) | — |
+| `tk-demo-dir` | `onedir --windowed` | **18.81 MiB** | 1.04s | `45,582 B` → `6,098 B` (-86.6%) | 1,038 (`_internal/`) |
+| `demo-api.exe` | `onefile --small` | **11.59 MiB** | 4.41s | `163,041 B` → `17,800 B` (-89.1%) | — |
+| `demo-api-dir` | `onedir` | **29.23 MiB** | 1.42s | `159,600 B` → `22,084 B` (-86.2%) | **26** (`_internal/`) |
+| `nuitka-bench.exe` | `onefile --small` | **29.03 MiB** | 15.30s | `505,244 B` → `52,129 B` (-89.7%) | — (`site-cache`: **45** files, `801` virtual) |
+| `nuitka-bench-dir` | `onedir` | **68.02 MiB** | 5.17s | `494,274 B` → `65,982 B` (-86.7%) | **75** (vs `930` flat pre-`virtual_data`) |
 
 ### Core Library Smoke Test (`libs-smoke.exe`)
 

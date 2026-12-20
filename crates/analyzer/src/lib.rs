@@ -189,6 +189,7 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
         .map(|(p, is_user)| (normalize_path(&p), is_user))
         .collect();
     let mut index = index_python_modules(&normalized_roots, &excludes, &ignore_dirs);
+    index_pth_dirs(&site_dirs, &excludes, &mut index);
     let mut modules_map: BTreeMap<String, PythonModuleFile> = BTreeMap::new();
     let mut assets_map: BTreeMap<String, SiteAssetFile> = BTreeMap::new();
     let mut dist_info_prefixes: BTreeSet<String> = BTreeSet::new();
@@ -411,20 +412,6 @@ pub fn analyze_project(req: &AnalyzeRequest) -> Result<AnalysisResult, AnalyzerE
             if rule.triggers.iter().any(|t| visited_top_levels.contains(t)) {
                 triggered_rules.insert(rule.name.clone());
                 if rule.name == "pywin32" {
-                    let newly_indexed = index_pywin32_pth_dirs(&site_dirs, &excludes, &mut index);
-                    for mod_name in newly_indexed {
-                        let already_loaded = modules_map.contains_key(&mod_name)
-                            || index
-                                .native_modules
-                                .get(&mod_name)
-                                .is_some_and(|n| assets_map.contains_key(&n.rel_path));
-                        if !already_loaded && visited_top_levels.contains(&mod_name) {
-                            seen_imports.remove(&mod_name);
-                            if enqueue_module(&mod_name, &mut seen_imports, &mut queue) {
-                                added_new = true;
-                            }
-                        }
-                    }
                     collect_pywin32_system_dlls(&site_dirs, &mut assets_map);
                 }
                 for pkg in &rule.include_packages {
@@ -712,63 +699,179 @@ fn index_python_modules(
     }
 }
 
-/// Index direct `.py` and native extension modules inside `pywin32`'s `.pth` directories
-/// (`<sp>/win32` and `<sp>/win32/lib`), flattening their relative paths to `site/` root so
-/// `import win32file` and `import pywintypes` work directly with `embed_boot.py`.
-fn index_pywin32_pth_dirs(
-    site_dirs: &[PathBuf],
-    excludes: &BTreeSet<String>,
-    index: &mut ModuleIndex,
-) -> Vec<String> {
-    let mut newly_indexed = Vec::new();
-    for sp in site_dirs {
-        for sub in ["win32", "win32/lib"] {
-            let dir = sp.join(sub);
-            let Ok(entries) = fs::read_dir(&dir) else {
+/// Parse relative directory entries from a PEP-compliant `.pth` file without executing code.
+///
+/// Blank lines, `#` comments, executable `import ...` lines, absolute paths, `..` escapes above
+/// `site_dir`, missing directories, and duplicate entries are ignored safely.
+fn parse_pth_entries(site_dir: &Path, content: &str) -> Vec<PathBuf> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut dirs = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "import" || trimmed.starts_with("import ") || trimmed.starts_with("import\t")
+        {
+            continue;
+        }
+        let slashed = trimmed.replace('\\', "/");
+        if slashed.starts_with('/')
+            || (slashed.len() >= 2
+                && slashed.as_bytes()[1] == b':'
+                && slashed.as_bytes()[0].is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        let mut escaped = false;
+        for seg in slashed.split('/') {
+            if seg.is_empty() || seg == "." {
                 continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
+            }
+            if seg == ".." {
+                if parts.pop().is_none() {
+                    escaped = true;
+                    break;
+                }
+            } else {
+                parts.push(seg);
+            }
+        }
+        if escaped || parts.is_empty() {
+            continue;
+        }
+        let joined = parts.join("/");
+        let dedup_key = if cfg!(windows) {
+            joined.to_ascii_lowercase()
+        } else {
+            joined
+        };
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let mut candidate = site_dir.to_path_buf();
+        for part in parts {
+            candidate.push(part);
+        }
+        if candidate.is_dir() {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+/// Discover and deduplicate all valid relative directories declared by `*.pth` files in `site_dir`.
+fn discover_pth_dirs(site_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(site_dir) else {
+        return Vec::new();
+    };
+    let mut pth_files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pth"))
+        })
+        .collect();
+    pth_files.sort();
+
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out = Vec::new();
+    for pth_path in pth_files {
+        let Ok(bytes) = fs::read(&pth_path) else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes);
+        for dir in parse_pth_entries(site_dir, &content) {
+            if seen.insert(dir.clone()) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// Index `.py` modules, packages (subdirs with `__init__.py`), and native extensions inside all
+/// directories referenced by `*.pth` files in `site_dirs`, flattening their paths to `site/` root.
+fn index_pth_dirs(site_dirs: &[PathBuf], excludes: &BTreeSet<String>, index: &mut ModuleIndex) {
+    for sp in site_dirs {
+        let pth_dirs = discover_pth_dirs(sp);
+        if pth_dirs.is_empty() {
+            continue;
+        }
+        let pth_dir_set: BTreeSet<PathBuf> = pth_dirs.iter().cloned().collect();
+        for dir in &pth_dirs {
+            for entry in WalkDir::new(dir)
+                .max_depth(8)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    let name = e.file_name().to_string_lossy();
+                    if e.file_type().is_dir() {
+                        if name == "__pycache__"
+                            || name.ends_with(".dist-info")
+                            || name.ends_with(".egg-info")
+                            || pth_dir_set.contains(e.path())
+                        {
+                            return false;
+                        }
+                        if e.depth() == 1 && excludes.contains(name.as_ref()) {
+                            return false;
+                        }
+                        // Only descend into real packages so helper dirs like `win32/test/` stay unindexed.
+                        if !e.path().join("__init__.py").is_file() {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
                     continue;
                 }
-                let fname = entry.file_name().to_string_lossy().into_owned();
-                if fname.ends_with(".py") {
-                    let (mod_name, is_pkg) = path_to_module_name(&fname);
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(dir) else {
+                    continue;
+                };
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                if rel_slash.ends_with(".py") {
+                    let (mod_name, is_pkg) = path_to_module_name(&rel_slash);
                     if mod_name.is_empty()
-                        || !is_py_identifier(&mod_name)
+                        || !mod_name.split('.').all(is_py_identifier)
                         || is_excluded(&mod_name, excludes)
                     {
                         continue;
                     }
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        index.modules.entry(mod_name.clone())
-                    {
-                        slot.insert(IndexedModule {
-                            source_path: path,
-                            is_package: is_pkg,
-                            rel_py_path: fname,
-                            is_user_code: false,
-                        });
-                        newly_indexed.push(mod_name);
-                    }
-                } else if let Some(mod_name) = native_ext_module_name(&fname)
-                    && !is_excluded(&mod_name, excludes)
-                    && let std::collections::hash_map::Entry::Vacant(slot) =
-                        index.native_modules.entry(mod_name.clone())
-                {
-                    let executable = is_exec_asset(&fname);
-                    slot.insert(IndexedNativeModule {
-                        source_path: path,
-                        rel_path: fname,
-                        executable,
+                    index.modules.entry(mod_name).or_insert(IndexedModule {
+                        source_path: path.to_path_buf(),
+                        is_package: is_pkg,
+                        rel_py_path: rel_slash,
+                        is_user_code: false,
                     });
-                    newly_indexed.push(mod_name);
+                } else if let Some(mod_name) = native_ext_module_name(&rel_slash)
+                    && !is_excluded(&mod_name, excludes)
+                {
+                    let executable = is_exec_asset(&rel_slash);
+                    index
+                        .native_modules
+                        .entry(mod_name)
+                        .or_insert(IndexedNativeModule {
+                            source_path: path.to_path_buf(),
+                            rel_path: rel_slash,
+                            executable,
+                        });
                 }
             }
         }
     }
-    newly_indexed
 }
 
 /// Place `pywin32_system32/*.dll` (`pywintypes3XX.dll`, `pythoncom3XX.dll`) directly at `site/`
@@ -2155,6 +2258,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            sp_dir.join("pywin32.pth"),
+            "# .pth file for the PyWin32 extensions\nwin32\nwin32\\lib\nPythonwin\nimport pywin32_bootstrap\n",
+        )
+        .unwrap();
+        fs::write(
             sp_dir.join("docker-7.1.0.dist-info/METADATA"),
             "Name: docker\n",
         )
@@ -2267,6 +2375,85 @@ mod tests {
                 .iter()
                 .any(|a| a.rel_path == "pywintypes312.dll")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_pth_entries_handles_pywin32_comments_imports_dedup_and_escapes() {
+        let tmp = temp_dir("pth-parser");
+        let sp = tmp.join("site-packages");
+        let outside = tmp.join("outside");
+        for dir in ["win32/lib", "vendor/sub", "nested/real"] {
+            fs::create_dir_all(sp.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&outside).unwrap();
+        let abs_outside = outside.to_string_lossy().replace('\\', "/");
+        let content = format!(
+            "\u{feff}# pywin32-style .pth\n\
+             \n\
+               win32  \n\
+             win32\\lib\n\
+             ./win32\n\
+             win32/../win32/lib\n\
+             nested/../vendor/sub\n\
+             missing_dir\n\
+             Pythonwin\n\
+             import pywin32_bootstrap\n\
+             import os; os.system('evil')\n\
+             import\tignored\n\
+             ../outside\n\
+             win32/../../outside\n\
+             {abs_outside}\n\
+             /etc\n\
+             C:\\Windows\\System32\n\
+             .\n\
+             ..\n"
+        );
+
+        let dirs = parse_pth_entries(&sp, &content);
+        assert_eq!(
+            dirs,
+            vec![
+                sp.join("win32"),
+                sp.join("win32").join("lib"),
+                sp.join("vendor").join("sub"),
+            ]
+        );
+
+        // Verify a generic non-pywin32 `.pth` file exposes both flat modules and packages.
+        let app_dir = tmp.join("app_src");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(sp.join("vendor/sub/mypkg")).unwrap();
+        fs::write(sp.join("vendor/sub/helper_mod.py"), "import mypkg.leaf\n").unwrap();
+        fs::write(sp.join("vendor/sub/mypkg/__init__.py"), "").unwrap();
+        fs::write(sp.join("vendor/sub/mypkg/leaf.py"), "VAL = 7\n").unwrap();
+        fs::write(sp.join("custom.pth"), "vendor/sub\n").unwrap();
+        let entry = app_dir.join("main.py");
+        fs::write(&entry, "import helper_mod\n").unwrap();
+
+        let res = analyze_project(&AnalyzeRequest {
+            entry_file: entry,
+            entry_module: "main".into(),
+            venv_dir: None,
+            extra_site_dirs: vec![sp],
+            extra_src_dirs: vec![],
+            extra_ignore_dirs: vec![],
+            hidden_imports: vec![],
+            exclude_modules: vec![],
+            include_packages: vec![],
+            rule_files: vec![],
+            qt_trim: QtTrimOptions::default(),
+        })
+        .unwrap();
+        let mods: BTreeMap<&str, &str> = res
+            .modules
+            .iter()
+            .map(|m| (m.module_name.as_str(), m.rel_py_path.as_str()))
+            .collect();
+        assert_eq!(mods.get("helper_mod"), Some(&"helper_mod.py"));
+        assert_eq!(mods.get("mypkg"), Some(&"mypkg/__init__.py"));
+        assert_eq!(mods.get("mypkg.leaf"), Some(&"mypkg/leaf.py"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

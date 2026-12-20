@@ -2,22 +2,22 @@
 
 [English](README.md) | **简体中文**
 
-面向 **Windows、Linux 与 macOS** 的 Rust 高性能通用 Python 打包器，覆盖 **桌面 GUI（Tkinter / CustomTkinter / PySide6 / PyQt6）**、**Web 与云后端（FastAPI / Flask / Django / boto3 / SQLAlchemy / psycopg / asyncpg）**、**数据科学/图像（NumPy / pandas / SciPy / Matplotlib / OpenCV / Pillow）** 以及 **脚本/CLI**。基于进程内嵌 `libpython`、零 `python.exe`/零 `python3XX.zip`/业务与标准库零 `.py`/`.pyc` 落盘、`dist-info`/`tzdata` 内存直读、30 条内置规则、`fast-onepack.toml` 配置、并行 `zstd` 压缩与 `astral-sh/python-build-standalone` 自动拉取。
+面向 **Windows、Linux 与 macOS** 的 Rust 高性能通用 Python 打包器，覆盖 **桌面 GUI（Tkinter / CustomTkinter / PySide6 / PyQt6）**、**Web 与云后端（FastAPI / Flask / Django / boto3 / SQLAlchemy / psycopg / asyncpg）**、**数据科学/图像（NumPy / pandas / SciPy / Matplotlib / OpenCV / Pillow）** 以及 **脚本/CLI**。基于进程内嵌 `libpython`（`3.14+` 使用 `PyInitConfig`，`3.10`–`3.13` 使用 `PyPreConfig`/`PyConfig`）、零 `python.exe`/零 `python3XX.zip`/业务与标准库零 `.py`/`.pyc` 落盘、`dist-info`/`tzdata` 内存直读、30 条内置规则、`fast-onepack.toml` 配置、并行 `zstd` 压缩、`zstd` 压缩 `FOPK` 清单与 `astral-sh/python-build-standalone` 自动拉取。
 
 ## 核心设计（Level 2 进程内嵌架构）
 
 - **零 Python→C 编译后端**：跳过 `gcc`/`cl.exe`/LTO 慢编译，聚焦极速静态分析、依赖收集与并行打包。
 - **双启动器支持（控制台 + Windows GUI 无黑窗）**：
   - `fast-onepack-stub`（控制台子系统）与 `fast-onepack-stubw.exe`（Windows `windows_subsystem = "windows"`，通过 `--windowed` 启用，无控制台弹窗，分离模式下自动兜底空 `stdout`/`stderr`）；
-  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`），任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
+  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`）；`3.14+`（含无 GIL）采用不透明 PEP 741 `PyInitConfig` 初始化，`3.10`–`3.13` 采用 `PyPreConfig`/`PyConfig`，完全移除 7 个已弃用全局初始化 API（`Py_SetProgramName`、`Py_SetPythonHome`、`PySys_SetArgvEx`、`Py_UTF8Mode`、`Py_NoSiteFlag`、`Py_NoUserSiteDirectory`、`Py_UnbufferedStdioFlag`），并由 Windows / Linux x64 / Linux ARM64 / macOS ARM64 **20 项** CI 矩阵（含 `smoke-py-versions`）覆盖验证；任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
 - **零 `python3XX.zip`、零 `sitecustomize`、业务与标准库零 `.py`/`.pyc` 落盘**：
-  - 所有标准库、依赖及业务 `.pyc` 字节码统一以 **`zstd`** 压缩保存在 `FOPK` 归档内；
-  - 启动前从 `FOPK` 解压 `encodings*` 注入 `PyImport_FrozenModules` 完成解释器冷启，并通过 `PyImport_AppendInittab` 注册纯 Rust 内置模块 `_fast_onepack` 在内存中直接解压加载（支持 PEP 420 命名空间包与混合 `.pyd`/`.so` 包）。
+  - 所有标准库、依赖及业务 `.pyc` 字节码统一以 **`zstd`** 压缩保存在 `FOPK` 归档内，且 `FOPK` 清单 JSON 本身采用 `zstd` 压缩（`FOPK\x01\x01\x00\x00`，向后兼容旧版未压缩 `FOPK\x01\x00\x00\x00`，实测清单体积缩小 **86.2%–89.7%**）；
+  - 启动前从 `FOPK` 解压 `encodings*` 注入 `PyImport_FrozenModules` 完成解释器冷启，并通过 `PyInitConfig_AddModule`（`3.14+`）/ `PyImport_AppendInittab`（`3.10`–`3.13`）注册纯 Rust 内置模块 `_fast_onepack` 在内存中直接解压加载（支持 PEP 420 命名空间包与混合 `.pyd`/`.so` 包）。启动路径不再预导入 `json` 或往返序列化完整清单（通过 `_fast_onepack.entry_info()` 直接读取入口元数据），复用单个 `zstd` `Decompressor`，并在 Windows 上基于清单 `.dll` 条目直接注册 `add_dll_directory`（替代每次热启 `os.walk(site/)`）。
 - **按需裁剪运行时 + GUI 自动配置**：
   - 自动匹配目标平台与 Python 版本，校验 `SHA256SUMS` 并本地缓存；基于导入依赖闭包按需裁剪标准库 `.pyc`（保留启动依赖、全部 `encodings.*` 及 `stringprep`/`unicodedata`）与可选原生/GUI 库（`OpenSSL`/`_ssl`/`_hashlib`、`_decimal`、`_lzma`/`_bz2`、`_ctypes`/`libffi`、`sqlite3`、`xml`/`pyexpat`、`tcl/tix8.4.3`），并省略清单 JSON 中的默认 `false` 布尔字段；
   - 检测到 `tkinter` / `_tkinter` / `turtle` / `customtkinter` 时自动保留 `tcl/`、`tk`、`_tkinter` 与 `Lib/tkinter` 并使用独立的 `-tk` 字节码缓存，启动时自动设置 `TCL_LIBRARY`、`TK_LIBRARY`；
   - 检测到 `PySide6` / `PyQt6` 时自动收集完整包与插件，并在启动时自动配置 `QT_PLUGIN_PATH`、`QML2_IMPORT_PATH` 与 Windows DLL 搜索路径。
-- **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；内置 30 条 TOML 规则（`tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`pillow`、`requests`、`certifi`、`numpy`、`pandas`、`scipy`、`matplotlib`、`opencv`/`cv2`、`boto3`、`flask`、`django`、`sqlalchemy`、`psycopg`、`asyncpg`、`greenlet`、`tzdata`、`cryptography`、`pywin32`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld`）；支持 `include_libs_dirs` 自动收集 `numpy.libs/`、`pandas.libs/`、`scipy.libs/`、`pillow.libs/`、`cryptography.libs/`、`opencv_*python*.libs/`、`psycopg_binary.libs/` 等同级原生库目录（大小写不敏感匹配）；支持 `include_source_assets` 按需将加载器直读的 `.py` 配置保留在磁盘（如 `cv2/config.py`、`cv2/config-*.py`），并配合 `FastOnepackFinder.find_spec` 的 `sys.OpenCV_LOADER` 保护支持 `cv2` 原生扩展重入加载；默认启用内存虚拟数据（`virtual_data = true`），将 `*.dist-info/` 与 `tzdata/` 打包进 `FOPK`（`virtual_data` 条目）并通过 `_fast_onepack.read_data` 内存直读（`importlib.metadata` / `importlib.resources.files()` / `zoneinfo` 在 `--onefile` 与 `--onedir` 下均零落盘）；原生库、`certifi/cacert.pem` 与 `--add-data` 保持落盘并通过 `FileReader` / 混合回退正常解析。
+- **多进程与声明式规则**：原生接管 `--multiprocessing-fork`（`uvicorn --workers N`）；使用通用 `.pth` 解析器扫描 `site-packages`（跳过空行、`#` 注释、可执行 `import` 行、绝对路径与 `..` 越界并去重）；内置 30 条 TOML 规则（`tkinter`、`customtkinter`、`pyside6`、`pyqt6`、`pillow`、`requests`、`certifi`、`numpy`、`pandas`、`scipy`、`matplotlib`、`opencv`/`cv2`、`boto3`、`flask`、`django`、`sqlalchemy`、`psycopg`、`asyncpg`、`greenlet`、`tzdata`、`cryptography`、`pywin32`、`fastapi`、`starlette`、`pydantic`、`uvicorn`、`anyio`、`httptools`、`fast_logd`、`fast_gmssld`）；支持 `include_libs_dirs` 自动收集 `numpy.libs/`、`pandas.libs/`、`scipy.libs/`、`pillow.libs/`、`cryptography.libs/`、`opencv_*python*.libs/`、`psycopg_binary.libs/` 等同级原生库目录（大小写不敏感匹配）；支持 `include_source_assets` 按需将加载器直读的 `.py` 配置保留在磁盘（如 `cv2/config.py`、`cv2/config-*.py`），并配合 `FastOnepackFinder.find_spec` 的 `sys.OpenCV_LOADER` 保护支持 `cv2` 原生扩展重入加载；默认启用内存虚拟数据（`virtual_data = true`），将 `*.dist-info/` 与 `tzdata/` 打包进 `FOPK`（`virtual_data` 条目）并通过 `_fast_onepack.read_data` 内存直读（`importlib.metadata` / `importlib.resources.files()` / `zoneinfo` 在 `--onefile` 与 `--onedir` 下均零落盘；例如 `nuitka-fastapi-bench` 的 `onedir` 文件数由 `930` 降至 **`75`**，`onefile` `site-cache` 仅提取 **`45`** 个文件）；原生库、`certifi/cacert.pem` 与 `--add-data` 保持落盘并通过 `FileReader` / 混合回退正常解析。
 - **紧凑 `--mode onedir` 目录布局**：输出 `<app>.exe`（及 `--extra-bin`）与 `_internal/{runtime,site,app.fopk}`（macOS `.app` 位于 `Contents/MacOS/_internal/`）；当不存在 `_internal/app.fopk` 时，启动器仍向后兼容旧版平铺 `exe_dir/{runtime,site,app.fopk}` 布局。
 - **声明式项目配置文件（`fast-onepack.toml` / `pyproject.toml`）**：支持 `--config <PATH>` 与 `--profile <NAME>`，省略 `--config` 时按顺序自动发现 `cwd/fast-onepack.toml` → `entry_dir/fast-onepack.toml` → `cwd/pyproject.toml`（仅含 `[tool.fast-onepack]`）→ `entry_dir/pyproject.toml`；支持所有 `BuildArgs` 字段（含 `site_dir`/`src`/`hidden_import`/`include_package`/`exclude`/`rules`/`copyright`/`extra_bin` 别名）并拒绝未知键；配置内相对路径（含 `add_data` 的 SRC）按配置文件目录解析；CLI 参数始终优先且默认参数不会覆盖配置，配置已指定 `entry_file` 时可零位置参数直接执行 `fast-onepack build`。示例见 [examples/tkinter_demo/fast-onepack.toml](examples/tkinter_demo/fast-onepack.toml)。
 
@@ -32,9 +32,9 @@
   - `--keep-tix`：在使用 `tkinter` 时保留 `tcl/tix8.4.3` 组件（默认剔除，消除 Tkinter `onedir` 最后 1 个残留 `WmDefault.py`）；
   - `--no-virtual-data`（配置 `virtual_data = false`）：关闭默认的内存虚拟数据打包，将 `*.dist-info/` 与 `tzdata/` 改回落盘提取；
   - `--no-bundle-vcredist`（配置 `bundle_vcredist = false`）：关闭 Windows 目标下缺失 MSVC++ 运行库 DLL（`msvcp140*.dll`、`concrt140.dll` 等）的自动回退打包（默认开启；自动跳过运行时与依赖已包含的 DLL，优先检索 `site-packages` 子目录，并在 `target == host` 时回退检索宿主 `System32`）；
-  - `--verify`（配置 `verify = true`）：构建后在临时 `FAST_ONEPACK_CACHE_DIR` 下以 `FAST_ONEPACK_VERIFY=1` 执行自检（30s 超时、跳过闪屏），验证入口模块导入及 ASGI 属性路径存在且不启动 uvicorn 或 GUI 事件循环（跨平台目标自动跳过）；
+  - `--verify`（配置 `verify = true`）：构建后在临时 `FAST_ONEPACK_CACHE_DIR` 下以 `FAST_ONEPACK_VERIFY=1` 执行自检（30s 超时、跳过闪屏），强制要求退出码为 `0` 且 stdout 含以 `[fast-onepack-verify] ok:` 开头的行，以验证入口模块导入及 ASGI 属性路径存在且不启动 uvicorn 或 GUI 事件循环（跨平台目标自动跳过）；
   - **Linux `GLIBC` 兼容性检查**：Linux 目标构建时自动扫描原生 `.so` 的 `SHT_GNU_VERNEED` 最高 `GLIBC_X.Y(.Z)` 依赖版本，高于 `GLIBC_2.28`（RHEL 8/CentOS 8/Debian 10 基线）时输出告警；
-  - `--small`：以最小体积为目标打包（未显式传入 `--zstd-level` 时默认使用 zstd level `19`，显式传入时以 `--zstd-level` 为准）；
+  - `--small`：以最小体积为目标打包（未显式传入 `--zstd-level` 时默认使用 zstd level `19`，显式传入时以 `--zstd-level` 为准；复用线程局部压缩器，`nuitka-fastapi-bench` `--small` 构建峰值自身工作集 **`158.32 MiB`**）；
   - `rules/pyside6.toml` 与 `rules/pyqt6.toml` 默认结合 `exclude_asset_prefixes` 与 `goblin` 动态库依赖闭包做**按需模块裁剪**（`PySide6` 纯 `QtWidgets` 单文件由 `85.13 MiB` 压至 `31.61 MiB`，叠加导入闭包与 `--small` 后进一步压至 `26.44 MiB` / `22.13 MiB`）；可通过 `--keep-all-qt`、`--keep-translations`、`--keep-opengl-sw` 按需保留。
 
 ## 常用命令
@@ -96,6 +96,19 @@ Push-Location examples/tkinter_demo; ..\..\target\release\fast-onepack.exe build
 | Tkinter `onedir` | 32.76 MiB (`1/0/0`) | **18.78 MiB** (**`0/0/0`**) | — | 222 / 529 | 1.01s |
 | PySide6 `onefile` | 31.61 MiB | **26.44 MiB** (-16.4%) | **22.13 MiB** (-30.0%) | 256 / 515 | 0.43s / 4.05s |
 | FastAPI `onefile` | 15.26 MiB | **13.54 MiB** (-11.2%) | **11.65 MiB** (-23.6%) | 344 / 515 | 1.26s / 3.21s |
+
+### 紧凑 `FOPK` 清单与 `virtual_data` 实测（Windows 11 x64，Python 3.12.16）
+
+基于 `FOPK\x01\x01\x00\x00`（`zstd` 压缩清单）、`virtual_data = true` 与 `_internal/` 紧凑 `onedir` 布局重建实测：
+
+| 产物 | 模式 | 体积 | 构建耗时 | 清单（原始 → 压缩） | `onedir` 文件数 |
+|---|---|---:|---:|---:|---:|
+| `tk-demo.exe` | `onefile --windowed --small` | **7.26 MiB** | 2.37s | `186,102 B` → `19,144 B` (-89.7%) | — |
+| `tk-demo-dir` | `onedir --windowed` | **18.81 MiB** | 1.04s | `45,582 B` → `6,098 B` (-86.6%) | 1,038（`_internal/`） |
+| `demo-api.exe` | `onefile --small` | **11.59 MiB** | 4.41s | `163,041 B` → `17,800 B` (-89.1%) | — |
+| `demo-api-dir` | `onedir` | **29.23 MiB** | 1.42s | `159,600 B` → `22,084 B` (-86.2%) | **26**（`_internal/`） |
+| `nuitka-bench.exe` | `onefile --small` | **29.03 MiB** | 15.30s | `505,244 B` → `52,129 B` (-89.7%) | —（`site-cache`：**45** 个，内存虚拟 `801` 个） |
+| `nuitka-bench-dir` | `onedir` | **68.02 MiB** | 5.17s | `494,274 B` → `65,982 B` (-86.7%) | **75**（相对旧平铺 `930` 个） |
 
 ### 常用库实测（`libs-smoke.exe`）
 
