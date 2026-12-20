@@ -105,6 +105,8 @@ pub type Result<T> = std::result::Result<T, RuntimeError>;
 pub fn host_target() -> Result<&'static str> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     return Ok("x86_64-pc-windows-msvc");
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    return Ok("aarch64-pc-windows-msvc");
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return Ok("x86_64-unknown-linux-gnu");
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -115,6 +117,7 @@ pub fn host_target() -> Result<&'static str> {
     return Ok("x86_64-apple-darwin");
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "aarch64"),
@@ -131,6 +134,7 @@ pub fn is_supported_target(target: &str) -> bool {
     matches!(
         target,
         "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
             | "x86_64-unknown-linux-gnu"
             | "aarch64-unknown-linux-gnu"
             | "aarch64-apple-darwin"
@@ -270,7 +274,7 @@ impl RuntimeTrimOptions {
 pub struct FetchOptions {
     /// Requested Python version, e.g. `"3.12"` or `"3.12.16"`.
     pub python_version: String,
-    /// Target triple (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`).
+    /// Target triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
     pub target: String,
     /// Optional pinned release tag (e.g. `"20261215"`). If `None`, uses latest release or local cache.
     pub release_tag: Option<String>,

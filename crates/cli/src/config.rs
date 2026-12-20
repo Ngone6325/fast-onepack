@@ -6,7 +6,9 @@ use anyhow::{Context, Result, bail};
 use fast_onepack_archive::DEFAULT_ZSTD_LEVEL;
 use serde::Deserialize;
 
-use crate::{BuildArgs, CliEntryKind, CliMode};
+use crate::win_res::DpiAwareMode;
+use crate::win_sign::DEFAULT_SIGN_PASSWORD_ENV;
+use crate::{BuildArgs, CliDpiAware, CliEntryKind, CliMode};
 
 pub(crate) const DEFAULT_OUT_DIR: &str = "dist";
 pub(crate) const DEFAULT_HOST: &str = "127.0.0.1";
@@ -75,6 +77,37 @@ impl From<CliEntryKind> for ConfigEntryKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ConfigDpiAware {
+    #[serde(alias = "per_monitor_v2", alias = "PerMonitorV2")]
+    PerMonitorV2,
+    #[serde(alias = "System")]
+    System,
+    #[serde(alias = "Unaware")]
+    Unaware,
+}
+
+impl From<ConfigDpiAware> for DpiAwareMode {
+    fn from(value: ConfigDpiAware) -> Self {
+        match value {
+            ConfigDpiAware::PerMonitorV2 => DpiAwareMode::PerMonitorV2,
+            ConfigDpiAware::System => DpiAwareMode::System,
+            ConfigDpiAware::Unaware => DpiAwareMode::Unaware,
+        }
+    }
+}
+
+impl From<CliDpiAware> for ConfigDpiAware {
+    fn from(value: CliDpiAware) -> Self {
+        match value {
+            CliDpiAware::PerMonitorV2 => ConfigDpiAware::PerMonitorV2,
+            CliDpiAware::System => ConfigDpiAware::System,
+            CliDpiAware::Unaware => ConfigDpiAware::Unaware,
+        }
+    }
+}
+
 /// Declarative build configuration shared between root tables and `[profiles.<name>]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,8 +165,24 @@ pub(crate) struct BuildConfig {
     pub product_name: Option<String>,
     #[serde(alias = "copyright")]
     pub legal_copyright: Option<String>,
+    pub uac_admin: Option<bool>,
+    pub dpi_aware: Option<ConfigDpiAware>,
+    pub sign_pfx: Option<PathBuf>,
+    pub sign_thumbprint: Option<String>,
+    pub sign_timestamp: Option<String>,
+    pub sign_password_env: Option<String>,
+    pub signtool: Option<PathBuf>,
+    pub deb: Option<bool>,
+    pub desktop_categories: Option<String>,
+    pub desktop_comment: Option<String>,
+    pub deb_maintainer: Option<String>,
+    pub deb_depends: Option<String>,
     pub macos_bundle: Option<bool>,
     pub bundle_id: Option<String>,
+    pub codesign: Option<String>,
+    pub entitlements: Option<PathBuf>,
+    pub notarize_profile: Option<String>,
+    pub dmg: Option<bool>,
     pub add_data: Option<Vec<String>>,
     #[serde(alias = "extra_bin")]
     pub extra_bins: Option<Vec<PathBuf>>,
@@ -204,8 +253,24 @@ pub(crate) struct ResolvedBuildArgs {
     pub company_name: Option<String>,
     pub product_name: Option<String>,
     pub legal_copyright: Option<String>,
+    pub uac_admin: bool,
+    pub dpi_aware: Option<DpiAwareMode>,
+    pub sign_pfx: Option<PathBuf>,
+    pub sign_thumbprint: Option<String>,
+    pub sign_timestamp: Option<String>,
+    pub sign_password_env: String,
+    pub signtool: Option<PathBuf>,
+    pub deb: bool,
+    pub desktop_categories: Option<String>,
+    pub desktop_comment: Option<String>,
+    pub deb_maintainer: Option<String>,
+    pub deb_depends: Option<String>,
     pub macos_bundle: bool,
     pub bundle_id: Option<String>,
+    pub codesign: Option<String>,
+    pub entitlements: Option<PathBuf>,
+    pub notarize_profile: Option<String>,
+    pub dmg: bool,
     pub add_data: Vec<String>,
     pub extra_bins: Vec<PathBuf>,
     pub virtual_data: bool,
@@ -225,6 +290,9 @@ impl BuildConfig {
             bail!(
                 "{label}: `venv` cannot be combined with `requirements` or `dependencies` (choose either --venv or --requirements/--dep)"
             );
+        }
+        if self.sign_pfx.is_some() && self.sign_thumbprint.is_some() {
+            bail!("{label}: `sign_pfx` and `sign_thumbprint` cannot both be set");
         }
         Ok(())
     }
@@ -269,6 +337,15 @@ impl BuildConfig {
             *p = resolve_path(base_dir, p);
         }
         if let Some(p) = &mut self.splash {
+            *p = resolve_path(base_dir, p);
+        }
+        if let Some(p) = &mut self.sign_pfx {
+            *p = resolve_path(base_dir, p);
+        }
+        if let Some(p) = &mut self.signtool {
+            *p = resolve_path(base_dir, p);
+        }
+        if let Some(p) = &mut self.entitlements {
             *p = resolve_path(base_dir, p);
         }
         if let Some(list) = &mut self.extra_bins {
@@ -336,8 +413,24 @@ impl BuildConfig {
             company_name,
             product_name,
             legal_copyright,
+            uac_admin,
+            dpi_aware,
+            sign_pfx,
+            sign_thumbprint,
+            sign_timestamp,
+            sign_password_env,
+            signtool,
+            deb,
+            desktop_categories,
+            desktop_comment,
+            deb_maintainer,
+            deb_depends,
             macos_bundle,
             bundle_id,
+            codesign,
+            entitlements,
+            notarize_profile,
+            dmg,
             add_data,
             extra_bins,
             virtual_data,
@@ -411,8 +504,24 @@ impl BuildConfig {
             company_name: cli.company_name,
             product_name: cli.product_name,
             legal_copyright: cli.legal_copyright,
+            uac_admin: true_only(cli.uac_admin),
+            dpi_aware: cli.dpi_aware.map(Into::into),
+            sign_pfx: cli.sign_pfx,
+            sign_thumbprint: cli.sign_thumbprint,
+            sign_timestamp: cli.sign_timestamp,
+            sign_password_env: cli.sign_password_env,
+            signtool: cli.signtool,
+            deb: true_only(cli.deb),
+            desktop_categories: cli.desktop_categories,
+            desktop_comment: cli.desktop_comment,
+            deb_maintainer: cli.deb_maintainer,
+            deb_depends: cli.deb_depends,
             macos_bundle: true_only(cli.macos_bundle),
             bundle_id: cli.bundle_id,
+            codesign: cli.codesign,
+            entitlements: cli.entitlements,
+            notarize_profile: cli.notarize_profile,
+            dmg: true_only(cli.dmg),
             add_data: non_empty_strings(cli.add_data),
             extra_bins: non_empty_paths(cli.extra_bins),
             virtual_data: cli.no_virtual_data.then_some(false),
@@ -432,6 +541,9 @@ impl BuildConfig {
             bail!(
                 "--venv cannot be combined with --requirements or --dep (choose either an existing --venv or uv wheel staging)"
             );
+        }
+        if self.sign_pfx.is_some() && self.sign_thumbprint.is_some() {
+            bail!("--sign-pfx and --sign-thumbprint are mutually exclusive");
         }
         let small = self.small.unwrap_or(false);
         let zstd_level = self.zstd_level.unwrap_or(if small {
@@ -488,8 +600,26 @@ impl BuildConfig {
             company_name: self.company_name,
             product_name: self.product_name,
             legal_copyright: self.legal_copyright,
+            uac_admin: self.uac_admin.unwrap_or(false),
+            dpi_aware: self.dpi_aware.map(Into::into),
+            sign_pfx: self.sign_pfx,
+            sign_thumbprint: self.sign_thumbprint,
+            sign_timestamp: self.sign_timestamp,
+            sign_password_env: self
+                .sign_password_env
+                .unwrap_or_else(|| DEFAULT_SIGN_PASSWORD_ENV.to_string()),
+            signtool: self.signtool,
+            deb: self.deb.unwrap_or(false),
+            desktop_categories: self.desktop_categories,
+            desktop_comment: self.desktop_comment,
+            deb_maintainer: self.deb_maintainer,
+            deb_depends: self.deb_depends,
             macos_bundle: self.macos_bundle.unwrap_or(false),
             bundle_id: self.bundle_id,
+            codesign: self.codesign,
+            entitlements: self.entitlements,
+            notarize_profile: self.notarize_profile,
+            dmg: self.dmg.unwrap_or(false),
             add_data: self.add_data.unwrap_or_default(),
             extra_bins: self.extra_bins.unwrap_or_default(),
             virtual_data: self.virtual_data.unwrap_or(true),
@@ -1299,6 +1429,92 @@ tar_gz = true
         assert!(
             resolve_build_args(
                 parse_build(&["--config", both_cfg.to_str().unwrap()]),
+                &root
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn dist_3a_fields_merge_resolve_paths_and_reject_sign_conflict() {
+        let root = temp_dir("dist3a-cfg");
+        let cfg_path = root.join("fast-onepack.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+entry_file = "app.py"
+uac_admin = true
+dpi_aware = "per-monitor-v2"
+sign_pfx = "certs/dev.pfx"
+sign_timestamp = "http://ts.example"
+sign_password_env = "MY_PFX_PW"
+signtool = "tools/signtool.exe"
+deb = true
+desktop_categories = "Network;"
+desktop_comment = "Web service"
+deb_maintainer = "Dev <dev@example.com>"
+deb_depends = "libc6"
+codesign = "-"
+entitlements = "macos/app.entitlements"
+notarize_profile = "my-profile"
+dmg = true
+"#,
+        )
+        .unwrap();
+
+        let (cfg_res, _) = resolve_build_args(parse_build(&[]), &root).unwrap();
+        assert!(cfg_res.uac_admin);
+        assert_eq!(cfg_res.dpi_aware, Some(DpiAwareMode::PerMonitorV2));
+        assert_eq!(cfg_res.sign_pfx, Some(root.join("certs/dev.pfx")));
+        assert_eq!(cfg_res.sign_timestamp.as_deref(), Some("http://ts.example"));
+        assert_eq!(cfg_res.sign_password_env, "MY_PFX_PW");
+        assert_eq!(cfg_res.signtool, Some(root.join("tools/signtool.exe")));
+        assert!(cfg_res.deb);
+        assert_eq!(cfg_res.desktop_categories.as_deref(), Some("Network;"));
+        assert_eq!(cfg_res.desktop_comment.as_deref(), Some("Web service"));
+        assert_eq!(
+            cfg_res.deb_maintainer.as_deref(),
+            Some("Dev <dev@example.com>")
+        );
+        assert_eq!(cfg_res.deb_depends.as_deref(), Some("libc6"));
+        assert_eq!(cfg_res.codesign.as_deref(), Some("-"));
+        assert_eq!(
+            cfg_res.entitlements,
+            Some(root.join("macos/app.entitlements"))
+        );
+        assert_eq!(cfg_res.notarize_profile.as_deref(), Some("my-profile"));
+        assert!(cfg_res.dmg);
+
+        let empty = temp_dir("dist3a-cli");
+        let (defaults, _) = resolve_build_args(parse_build(&["app.py"]), &empty).unwrap();
+        assert!(!defaults.uac_admin);
+        assert_eq!(defaults.dpi_aware, None);
+        assert_eq!(defaults.sign_password_env, DEFAULT_SIGN_PASSWORD_ENV);
+        assert!(!defaults.deb);
+        assert!(!defaults.dmg);
+
+        // Reject --sign-pfx + --sign-thumbprint on CLI and across config merge.
+        assert!(
+            resolve_build_args(
+                parse_build(&["app.py", "--sign-pfx", "a.pfx", "--sign-thumbprint", "DEAD",]),
+                &empty
+            )
+            .is_err()
+        );
+        assert!(resolve_build_args(parse_build(&["--sign-thumbprint", "DEAD"]), &root).is_err());
+
+        let conflict_cfg = root.join("sign_conflict.toml");
+        fs::write(
+            &conflict_cfg,
+            "entry_file = \"app.py\"\nsign_pfx = \"a.pfx\"\nsign_thumbprint = \"DEAD\"\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_build_args(
+                parse_build(&["--config", conflict_cfg.to_str().unwrap()]),
                 &root
             )
             .is_err()

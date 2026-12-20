@@ -27,8 +27,10 @@ use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 
 mod config;
+mod linux_deb;
 mod macos_bundle;
 mod win_res;
+mod win_sign;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,7 +71,7 @@ enum RuntimeAction {
         /// Python version (e.g. `3.12` or `3.12.16`).
         #[arg(long, default_value = "3.12")]
         python: String,
-        /// Target triple (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`).
+        /// Target triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
         #[arg(long)]
         target: Option<String>,
         /// Optional pinned python-build-standalone release tag (e.g. `20261215`).
@@ -105,6 +107,13 @@ enum CliEntryKind {
     Asgi,
     Module,
     Script,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliDpiAware {
+    PerMonitorV2,
+    System,
+    Unaware,
 }
 
 #[derive(Debug, Parser)]
@@ -246,12 +255,60 @@ struct BuildArgs {
     /// Windows PE `LegalCopyright`.
     #[arg(long = "copyright")]
     legal_copyright: Option<String>,
+    /// Request administrator elevation (`requireAdministrator`) in the embedded Windows `RT_MANIFEST`.
+    #[arg(long = "uac-admin")]
+    uac_admin: bool,
+    /// Embed DPI awareness mode in the Windows `RT_MANIFEST` (`per-monitor-v2`, `system`, `unaware`).
+    #[arg(long = "dpi-aware", value_enum)]
+    dpi_aware: Option<CliDpiAware>,
+    /// Sign the generated Windows executable with a `.pfx` certificate via `signtool.exe`.
+    #[arg(long = "sign-pfx")]
+    sign_pfx: Option<PathBuf>,
+    /// Sign the generated Windows executable using a certificate store SHA-1 thumbprint via `signtool.exe`.
+    #[arg(long = "sign-thumbprint")]
+    sign_thumbprint: Option<String>,
+    /// Optional RFC 3161 timestamp server URL passed to `signtool.exe /tr <URL> /td sha256`.
+    #[arg(long = "sign-timestamp")]
+    sign_timestamp: Option<String>,
+    /// Environment variable containing the `--sign-pfx` password [default: FAST_ONEPACK_PFX_PASSWORD].
+    #[arg(long = "sign-password-env")]
+    sign_password_env: Option<String>,
+    /// Explicit path to `signtool.exe` (auto-discovers from `PATH` or newest Windows Kits bin dir).
+    #[arg(long = "signtool")]
+    signtool: Option<PathBuf>,
+    /// Generate a Debian `.deb` package (Linux targets; works cross-platform).
+    #[arg(long = "deb")]
+    deb: bool,
+    /// FreeDesktop `.desktop` `Categories=` field (enables `.desktop` generation inside `--deb`).
+    #[arg(long = "desktop-categories")]
+    desktop_categories: Option<String>,
+    /// FreeDesktop `.desktop` `Comment=` field (enables `.desktop` generation inside `--deb`).
+    #[arg(long = "desktop-comment")]
+    desktop_comment: Option<String>,
+    /// Debian `Maintainer` control field for `--deb`.
+    #[arg(long = "deb-maintainer")]
+    deb_maintainer: Option<String>,
+    /// Optional Debian `Depends` control field for `--deb`.
+    #[arg(long = "deb-depends")]
+    deb_depends: Option<String>,
     /// Generate a macOS `.app` bundle (auto-enabled on macOS targets when `--windowed` is set).
     #[arg(long)]
     macos_bundle: bool,
     /// Bundle identifier for macOS `Info.plist` (e.g. `com.example.myapp`).
     #[arg(long)]
     bundle_id: Option<String>,
+    /// Code-sign a macOS `.app` bundle with `codesign` (supports `"-"` ad-hoc; requires `--mode onedir --macos-bundle` on macOS).
+    #[arg(long = "codesign")]
+    codesign: Option<String>,
+    /// Optional entitlements `.plist` passed to `codesign --entitlements`.
+    #[arg(long = "entitlements")]
+    entitlements: Option<PathBuf>,
+    /// Keychain profile for `xcrun notarytool submit --keychain-profile <PROFILE> --wait` (macOS only).
+    #[arg(long = "notarize-profile")]
+    notarize_profile: Option<String>,
+    /// Package a macOS `.app` bundle into a compressed `.dmg` image via `hdiutil` (macOS only).
+    #[arg(long = "dmg")]
+    dmg: bool,
     /// Extra data file or directory bundled into `site/` (`SRC=DEST`, repeatable).
     #[arg(long = "add-data", value_name = "SRC=DEST")]
     add_data: Vec<String>,
@@ -448,7 +505,66 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
     let mut extra_data = collect_add_data_entries(&args.add_data)?;
     let is_windows = target.contains("windows");
     let is_macos = target.contains("apple-darwin");
+    let is_linux = target.contains("linux");
     let windowed = args.windowed && !args.console;
+    let pack_mode = match args.mode {
+        CliMode::Onefile => PackMode::Onefile,
+        CliMode::Onedir => PackMode::Onedir,
+    };
+    let make_macos_bundle = is_macos && (args.macos_bundle || windowed);
+    let sign_opts = win_sign::SignOptions {
+        pfx: args.sign_pfx.as_deref(),
+        thumbprint: args.sign_thumbprint.as_deref(),
+        password_env: &args.sign_password_env,
+        timestamp_url: args.sign_timestamp.as_deref(),
+        signtool: args.signtool.as_deref(),
+        target: &target,
+    };
+
+    if sign_opts.is_requested() {
+        if !is_windows {
+            bail!("--sign-pfx / --sign-thumbprint requires a Windows target (got '{target}')");
+        }
+        if !cfg!(windows) {
+            bail!(
+                "Windows Authenticode signing (--sign-pfx / --sign-thumbprint) requires a Windows host"
+            );
+        }
+    }
+    if args.deb && !is_linux {
+        bail!("--deb requires a Linux target (got '{target}')");
+    }
+    if args.codesign.is_some() {
+        if !is_macos {
+            bail!("--codesign requires a macOS target (got '{target}')");
+        }
+        if pack_mode == PackMode::Onefile || !make_macos_bundle {
+            bail!(
+                "--codesign is not supported for raw onefile Mach-O overlays; use --mode onedir --macos-bundle"
+            );
+        }
+        if !cfg!(target_os = "macos") {
+            bail!("macOS code signing (--codesign) requires a macOS host");
+        }
+    }
+    if args.dmg {
+        if !is_macos || !make_macos_bundle {
+            bail!(
+                "--dmg requires a macOS .app bundle (--target *-apple-darwin and --macos-bundle)"
+            );
+        }
+        if !cfg!(target_os = "macos") {
+            bail!("macOS DMG creation (--dmg) requires a macOS host");
+        }
+    }
+    if args.notarize_profile.is_some() {
+        if !is_macos || (!make_macos_bundle && !args.dmg) {
+            bail!("--notarize-profile requires a macOS .app bundle or --dmg");
+        }
+        if !cfg!(target_os = "macos") {
+            bail!("macOS notarization (--notarize-profile) requires a macOS host");
+        }
+    }
 
     let exe_name = if is_windows {
         format!("{app_name}.exe")
@@ -567,8 +683,15 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         windowed,
         &args.stub_version,
     )?;
+    let manifest_xml = if is_windows && (args.uac_admin || args.dpi_aware.is_some()) {
+        Some(win_res::build_manifest_xml(args.uac_admin, args.dpi_aware))
+    } else {
+        None
+    };
     let mut patched_stub_tmp: Option<PathBuf> = None;
-    let stub_path = if is_windows && (args.icon.is_some() || !version_info.is_empty()) {
+    let stub_path = if is_windows
+        && (args.icon.is_some() || !version_info.is_empty() || manifest_xml.is_some())
+    {
         if let Some(icon) = args.icon.as_deref()
             && !icon.is_file()
         {
@@ -590,6 +713,7 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             &tmp,
             args.icon.as_deref(),
             (!version_info.is_empty()).then_some(&version_info),
+            manifest_xml.as_deref(),
         ) {
             let _ = fs::remove_file(&tmp);
             return Err(err);
@@ -602,10 +726,6 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
 
     // 5. Assemble archive entries & write output.
     let t_pack = Instant::now();
-    let pack_mode = match args.mode {
-        CliMode::Onefile => PackMode::Onefile,
-        CliMode::Onedir => PackMode::Onedir,
-    };
     let entry_kind = match resolved_entry_kind {
         CliEntryKind::Asgi => EntrypointKind::Asgi,
         CliEntryKind::Module => EntrypointKind::Module,
@@ -682,7 +802,6 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         entries: Vec::new(),
     };
 
-    let make_macos_bundle = is_macos && (args.macos_bundle || windowed);
     let macos_version = args
         .product_version
         .as_deref()
@@ -914,6 +1033,52 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         }
     }
 
+    let signed_exe = if sign_opts.is_requested() {
+        let exe_to_sign = match pack_mode {
+            PackMode::Onefile => final_output.clone(),
+            PackMode::Onedir => final_output.join(&exe_name),
+        };
+        win_sign::sign_windows_binary(&exe_to_sign, &sign_opts)?;
+        Some(exe_to_sign)
+    } else {
+        None
+    };
+
+    if let Some(identity) = args.codesign.as_deref() {
+        macos_bundle::codesign_bundle(&final_output, identity, args.entitlements.as_deref())?;
+    }
+
+    let dmg_output = if args.dmg {
+        let dmg_path = args.out_dir.join(format!("{app_name}.dmg"));
+        macos_bundle::create_dmg(&final_output, &dmg_path, &app_name)?;
+        Some(dmg_path)
+    } else {
+        None
+    };
+
+    if let Some(profile) = args.notarize_profile.as_deref() {
+        let artifact = dmg_output.as_deref().unwrap_or(final_output.as_path());
+        macos_bundle::notarize_path(artifact, profile)?;
+    }
+
+    let (bundle_exec_rels, bundle_symlinks) = if pack_mode == PackMode::Onedir {
+        collect_onedir_posix_metadata(&analysis.assets, &runtime)
+    } else {
+        (BTreeSet::new(), BTreeMap::new())
+    };
+    let extra_onefile_bins: Vec<(String, PathBuf)> =
+        if pack_mode == PackMode::Onefile && !make_macos_bundle {
+            copied_extra_bins
+                .iter()
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    Some((name, p.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
     let tar_gz_output = if args.tar_gz {
         let (tar_path, tar_root_name) = if make_macos_bundle {
             (
@@ -949,37 +1114,13 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             }
         }
         if pack_mode == PackMode::Onedir {
-            let internal_rel = if make_macos_bundle {
-                format!("{tar_root_name}/Contents/MacOS/_internal")
-            } else {
-                format!("{tar_root_name}/_internal")
-            };
-            for asset in &analysis.assets {
-                if asset.executable {
-                    exec_paths.insert(format!("{internal_rel}/site/{}", asset.rel_path));
-                }
+            for rel in &bundle_exec_rels {
+                exec_paths.insert(format!("{bin_rel_prefix}/{rel}"));
             }
-            if let Some(modes) = read_runtime_modes(&runtime) {
-                for rel in modes {
-                    exec_paths.insert(format!("{internal_rel}/runtime/{rel}"));
-                }
-            }
-            for (rel, link_target) in read_runtime_symlinks(&runtime) {
-                symlinks.insert(format!("{internal_rel}/runtime/{rel}"), link_target);
+            for (rel, link_target) in &bundle_symlinks {
+                symlinks.insert(format!("{bin_rel_prefix}/{rel}"), link_target.clone());
             }
         }
-        let extra_onefile_bins: Vec<(String, PathBuf)> =
-            if pack_mode == PackMode::Onefile && !make_macos_bundle {
-                copied_extra_bins
-                    .iter()
-                    .filter_map(|p| {
-                        let name = p.file_name()?.to_str()?.to_string();
-                        Some((name, p.clone()))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
         write_output_tar_gz(
             &tar_path,
             &tar_root_name,
@@ -989,6 +1130,37 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             &symlinks,
         )?;
         Some(tar_path)
+    } else {
+        None
+    };
+
+    let deb_output = if args.deb {
+        let deb_ver = args
+            .product_version
+            .as_deref()
+            .or(args.file_version.as_deref());
+        let deb_path = linux_deb::write_deb_package(
+            &args.out_dir,
+            &linux_deb::DebSpec {
+                app_name: &app_name,
+                exe_name: &exe_name,
+                mode: pack_mode,
+                target: &target,
+                version: deb_ver,
+                description: args.file_description.as_deref(),
+                maintainer: args.deb_maintainer.as_deref(),
+                depends: args.deb_depends.as_deref(),
+                windowed,
+                desktop_categories: args.desktop_categories.as_deref(),
+                desktop_comment: args.desktop_comment.as_deref(),
+                icon_path: args.icon.as_deref(),
+                source_path: &final_output,
+                extra_onefile_bins: &extra_onefile_bins,
+                exec_paths: &bundle_exec_rels,
+                symlinks: &bundle_symlinks,
+            },
+        )?;
+        Some(deb_path)
     } else {
         None
     };
@@ -1011,6 +1183,28 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
             "  tar.gz          : {} ({:.2} MiB)",
             tar_path.display(),
             tar_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    if let Some(deb_path) = &deb_output {
+        let deb_bytes = path_size_bytes(deb_path);
+        println!(
+            "  deb             : {} ({:.2} MiB)",
+            deb_path.display(),
+            deb_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    if let Some(dmg_path) = &dmg_output {
+        let dmg_bytes = path_size_bytes(dmg_path);
+        println!(
+            "  dmg             : {} ({:.2} MiB)",
+            dmg_path.display(),
+            dmg_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    if let Some(exe) = &signed_exe {
+        println!(
+            "  signed          : {} (Authenticode SHA-256)",
+            exe.display()
         );
     }
     println!("  mode / target   : {:?} / {target}", pack_mode);
@@ -1112,9 +1306,9 @@ fn cmd_build(raw_args: BuildArgs) -> Result<()> {
         );
     }
 
-    if !is_windows && cfg!(windows) && !args.tar_gz {
+    if !is_windows && cfg!(windows) && !args.tar_gz && !args.deb {
         eprintln!(
-            "[fast-onepack] note: NTFS does not store POSIX executable bits; run `chmod +x` on the target OS (or pass --tar-gz to emit a tarball with 0755 permissions)"
+            "[fast-onepack] note: NTFS does not store POSIX executable bits; run `chmod +x` on the target OS (or pass --tar-gz / --deb to emit outputs with 0755 permissions)"
         );
     }
 
@@ -1756,6 +1950,7 @@ fn uv_python_platform(target: &str, manylinux: &str) -> Result<String> {
         "aarch64-apple-darwin" => Ok("aarch64-apple-darwin".to_string()),
         "x86_64-apple-darwin" => Ok("x86_64-apple-darwin".to_string()),
         "x86_64-pc-windows-msvc" => Ok("x86_64-pc-windows-msvc".to_string()),
+        "aarch64-pc-windows-msvc" => Ok("aarch64-pc-windows-msvc".to_string()),
         _ => bail!("unsupported target triple for uv wheel staging: {target}"),
     }
 }
@@ -1929,6 +2124,9 @@ fn validate_stub_binary(path: &Path, target: &str) -> Result<()> {
         ("x86_64-pc-windows-msvc", goblin::Object::PE(pe)) => {
             pe.header.coff_header.machine == goblin::pe::header::COFF_MACHINE_X86_64
         }
+        ("aarch64-pc-windows-msvc", goblin::Object::PE(pe)) => {
+            pe.header.coff_header.machine == goblin::pe::header::COFF_MACHINE_ARM64
+        }
         ("x86_64-unknown-linux-gnu", goblin::Object::Elf(elf)) => {
             elf.header.e_machine == goblin::elf::header::EM_X86_64
         }
@@ -2028,6 +2226,28 @@ fn locate_stub(
              hint: pass --stub-path <path-to-stub> or --stub-version <release-tag> (e.g. v0.4.1)"
         ),
     }
+}
+
+fn collect_onedir_posix_metadata(
+    assets: &[fast_onepack_analyzer::SiteAssetFile],
+    runtime: &ResolvedRuntime,
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let mut exec_paths = BTreeSet::new();
+    let mut symlinks = BTreeMap::new();
+    for asset in assets {
+        if asset.executable {
+            exec_paths.insert(format!("_internal/site/{}", asset.rel_path));
+        }
+    }
+    if let Some(modes) = read_runtime_modes(runtime) {
+        for rel in modes {
+            exec_paths.insert(format!("_internal/runtime/{rel}"));
+        }
+    }
+    for (rel, link_target) in read_runtime_symlinks(runtime) {
+        symlinks.insert(format!("_internal/runtime/{rel}"), link_target);
+    }
+    (exec_paths, symlinks)
 }
 
 fn write_output_tar_gz(
@@ -2580,6 +2800,10 @@ mod tests {
             uv_python_platform("x86_64-pc-windows-msvc", "2_28").unwrap(),
             "x86_64-pc-windows-msvc"
         );
+        assert_eq!(
+            uv_python_platform("aarch64-pc-windows-msvc", "2_28").unwrap(),
+            "aarch64-pc-windows-msvc"
+        );
         assert!(uv_python_platform("x86_64-unknown-linux-gnu", "2.28").is_err());
         assert!(uv_python_platform("wasm32-unknown-unknown", "2_28").is_err());
     }
@@ -2712,6 +2936,28 @@ mod tests {
         fs::write(&mach_arm, make_macho(0x0100000c)).unwrap();
         assert!(validate_stub_binary(&mach_arm, "aarch64-apple-darwin").is_ok());
         assert!(validate_stub_binary(&mach_arm, "x86_64-apple-darwin").is_err());
+
+        // Minimal PE32+ headers for x86_64 (0x8664) and ARM64 (0xAA64).
+        let make_pe = |machine: u16| {
+            let e_lfanew = 0x80usize;
+            let opt_off = e_lfanew + 24;
+            let mut b = vec![0u8; opt_off + 240];
+            b[0..2].copy_from_slice(b"MZ");
+            b[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+            b[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+            b[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&machine.to_le_bytes());
+            b[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&240u16.to_le_bytes());
+            b[opt_off..opt_off + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            b
+        };
+        let pe_x64 = tmp.join("stub-pe-x64.exe");
+        fs::write(&pe_x64, make_pe(0x8664)).unwrap();
+        let pe_arm64 = tmp.join("stub-pe-arm64.exe");
+        fs::write(&pe_arm64, make_pe(0xAA64)).unwrap();
+        assert!(validate_stub_binary(&pe_x64, "x86_64-pc-windows-msvc").is_ok());
+        assert!(validate_stub_binary(&pe_x64, "aarch64-pc-windows-msvc").is_err());
+        assert!(validate_stub_binary(&pe_arm64, "aarch64-pc-windows-msvc").is_ok());
+        assert!(validate_stub_binary(&pe_arm64, "x86_64-pc-windows-msvc").is_err());
 
         // Plain sibling stub is ONLY returned when target == host.
         fs::write(tmp.join("fast-onepack-stub"), b"host").unwrap();

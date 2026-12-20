@@ -26,6 +26,9 @@ jobs:
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
           - runner: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz

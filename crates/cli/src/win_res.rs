@@ -1,10 +1,74 @@
-//! Pure-Rust PE icon (`.ico`) & `VS_VERSIONINFO` resource builders plus Windows resource updater.
+//! Pure-Rust PE icon (`.ico`), `VS_VERSIONINFO`, and `RT_MANIFEST` builders plus Windows resource updater.
 
 use std::path::Path;
 
 use anyhow::Result;
 #[cfg(any(windows, test))]
 use anyhow::{Context, bail};
+
+/// DPI awareness mode embedded into Windows `RT_MANIFEST` (`dpiAware` / `dpiAwareness`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DpiAwareMode {
+    PerMonitorV2,
+    System,
+    Unaware,
+}
+
+impl DpiAwareMode {
+    /// Parse a CLI/config string into a [`DpiAwareMode`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "per-monitor-v2" | "per_monitor_v2" | "permonitorv2" => Ok(Self::PerMonitorV2),
+            "system" => Ok(Self::System),
+            "unaware" => Ok(Self::Unaware),
+            other => anyhow::bail!(
+                "invalid --dpi-aware value '{other}' (expected per-monitor-v2, system, or unaware)"
+            ),
+        }
+    }
+}
+
+/// Build a UTF-8 Windows assembly manifest v1 XML payload (`RT_MANIFEST`, type 24, id 1).
+pub fn build_manifest_xml(uac_admin: bool, dpi_aware: Option<DpiAwareMode>) -> String {
+    let exec_level = if uac_admin {
+        "requireAdministrator"
+    } else {
+        "asInvoker"
+    };
+    let dpi_section = match dpi_aware {
+        Some(mode) => {
+            let (legacy, modern) = match mode {
+                DpiAwareMode::PerMonitorV2 => ("true/pm", "PerMonitorV2"),
+                DpiAwareMode::System => ("true", "System"),
+                DpiAwareMode::Unaware => ("false", "Unaware"),
+            };
+            format!(
+                r#"
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">{legacy}</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">{modern}</dpiAwareness>
+    </windowsSettings>
+  </application>"#
+            )
+        }
+        None => String::new(),
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="{exec_level}" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>{dpi_section}
+</assembly>
+"#
+    )
+}
 
 /// Version metadata embedded into Windows PE `RT_VERSION` (`VS_VERSIONINFO`) resources.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -222,13 +286,14 @@ pub fn build_version_info_resource(info: &VersionInfo) -> Vec<u8> {
     buf
 }
 
-/// Apply `.ico` icon and/or `VS_VERSIONINFO` resources to a standalone Windows stub PE file
+/// Apply `.ico` icon, `VS_VERSIONINFO`, and/or `RT_MANIFEST` resources to a standalone Windows stub PE file
 /// BEFORE any `FOPK` archive overlay is appended.
 #[cfg(windows)]
 pub fn apply_windows_resources(
     exe_path: &Path,
     icon_path: Option<&Path>,
     version_info: Option<&VersionInfo>,
+    manifest_xml: Option<&str>,
 ) -> Result<()> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
@@ -254,6 +319,7 @@ pub fn apply_windows_resources(
     const RT_ICON: *const u16 = make_int_resource(3);
     const RT_GROUP_ICON: *const u16 = make_int_resource(14);
     const RT_VERSION: *const u16 = make_int_resource(16);
+    const RT_MANIFEST: *const u16 = make_int_resource(24);
     const LANG_EN_US: u16 = 0x0409;
 
     let icon_res = match icon_path {
@@ -267,8 +333,9 @@ pub fn apply_windows_resources(
     let ver_bytes = version_info
         .filter(|v| !v.is_empty())
         .map(build_version_info_resource);
+    let manifest_bytes = manifest_xml.filter(|s| !s.is_empty()).map(str::as_bytes);
 
-    if icon_res.is_none() && ver_bytes.is_none() {
+    if icon_res.is_none() && ver_bytes.is_none() && manifest_bytes.is_none() {
         return Ok(());
     }
 
@@ -341,6 +408,24 @@ pub fn apply_windows_resources(
                 );
             }
         }
+        if let Some(bytes) = manifest_bytes {
+            let ok = unsafe {
+                UpdateResourceW(
+                    handle,
+                    RT_MANIFEST,
+                    make_int_resource(1),
+                    LANG_EN_US,
+                    bytes.as_ptr() as *const c_void,
+                    bytes.len() as u32,
+                )
+            };
+            if ok == 0 {
+                bail!(
+                    "UpdateResourceW(RT_MANIFEST) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
         Ok(())
     })();
 
@@ -367,10 +452,14 @@ pub fn apply_windows_resources(
     _exe_path: &Path,
     icon_path: Option<&Path>,
     version_info: Option<&VersionInfo>,
+    manifest_xml: Option<&str>,
 ) -> Result<()> {
-    if icon_path.is_some() || version_info.is_some_and(|v| !v.is_empty()) {
+    if icon_path.is_some()
+        || version_info.is_some_and(|v| !v.is_empty())
+        || manifest_xml.is_some_and(|s| !s.is_empty())
+    {
         eprintln!(
-            "[fast-onepack] warning: embedding Windows PE icon/version resources requires a Windows host; skipping"
+            "[fast-onepack] warning: embedding Windows PE icon/version/manifest resources requires a Windows host; skipping"
         );
     }
     Ok(())
@@ -432,5 +521,48 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == sig));
         assert_eq!(parse_version_quad("1.2.3"), [1, 2, 3, 0]);
         assert_eq!(parse_version_quad("2.5.10.99-beta"), [2, 5, 10, 99]);
+    }
+
+    #[test]
+    fn parses_dpi_aware_modes() {
+        assert_eq!(
+            DpiAwareMode::parse("per-monitor-v2").unwrap(),
+            DpiAwareMode::PerMonitorV2
+        );
+        assert_eq!(
+            DpiAwareMode::parse("PerMonitorV2").unwrap(),
+            DpiAwareMode::PerMonitorV2
+        );
+        assert_eq!(DpiAwareMode::parse("system").unwrap(), DpiAwareMode::System);
+        assert_eq!(
+            DpiAwareMode::parse("unaware").unwrap(),
+            DpiAwareMode::Unaware
+        );
+        assert!(DpiAwareMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn builds_manifest_xml_for_all_uac_and_dpi_combinations() {
+        let admin_only = build_manifest_xml(true, None);
+        assert!(
+            admin_only.starts_with(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+        );
+        assert!(admin_only.contains(r#"level="requireAdministrator""#));
+        assert!(!admin_only.contains("dpiAwareness"));
+
+        let pm_v2 = build_manifest_xml(false, Some(DpiAwareMode::PerMonitorV2));
+        assert!(pm_v2.contains(r#"level="asInvoker""#));
+        assert!(pm_v2.contains(">true/pm</dpiAware>"));
+        assert!(pm_v2.contains(">PerMonitorV2</dpiAwareness>"));
+
+        let admin_sys = build_manifest_xml(true, Some(DpiAwareMode::System));
+        assert!(admin_sys.contains(r#"level="requireAdministrator""#));
+        assert!(admin_sys.contains(">true</dpiAware>"));
+        assert!(admin_sys.contains(">System</dpiAwareness>"));
+
+        let unaware = build_manifest_xml(false, Some(DpiAwareMode::Unaware));
+        assert!(unaware.contains(r#"level="asInvoker""#));
+        assert!(unaware.contains(">false</dpiAware>"));
+        assert!(unaware.contains(">Unaware</dpiAwareness>"));
     }
 }

@@ -1,5 +1,6 @@
 //! macOS `.app` bundle generator for windowed/GUI applications.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -144,6 +145,267 @@ pub fn prepare_macos_app_bundle(
     Ok((app_dir, macos_dir))
 }
 
+/// Build `codesign` CLI arguments for a `.app` bundle (adds `--options runtime` for non-ad-hoc identities).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn build_codesign_args(
+    app_path: &Path,
+    identity: &str,
+    entitlements: Option<&Path>,
+) -> Vec<OsString> {
+    let id = identity.trim();
+    let mut args: Vec<OsString> = vec![
+        "--force".into(),
+        "--deep".into(),
+        "--sign".into(),
+        id.into(),
+    ];
+    if id != "-" {
+        args.push("--options".into());
+        args.push("runtime".into());
+    }
+    if let Some(ent) = entitlements {
+        args.push("--entitlements".into());
+        args.push(ent.as_os_str().to_os_string());
+    }
+    args.push(app_path.as_os_str().to_os_string());
+    args
+}
+
+/// Build `xcrun notarytool submit` CLI arguments.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn build_notarytool_args(artifact_path: &Path, keychain_profile: &str) -> Vec<OsString> {
+    vec![
+        "notarytool".into(),
+        "submit".into(),
+        artifact_path.as_os_str().to_os_string(),
+        "--keychain-profile".into(),
+        keychain_profile.trim().into(),
+        "--wait".into(),
+    ]
+}
+
+/// Build `xcrun stapler staple` CLI arguments.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn build_stapler_args(path: &Path) -> Vec<OsString> {
+    vec![
+        "stapler".into(),
+        "staple".into(),
+        path.as_os_str().to_os_string(),
+    ]
+}
+
+/// Build `hdiutil create` CLI arguments for a compressed UDZO `.dmg` image.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn build_hdiutil_args(staging_dir: &Path, dmg_path: &Path, volname: &str) -> Vec<OsString> {
+    vec![
+        "create".into(),
+        "-volname".into(),
+        volname.into(),
+        "-srcfolder".into(),
+        staging_dir.as_os_str().to_os_string(),
+        "-ov".into(),
+        "-format".into(),
+        "UDZO".into(),
+        dmg_path.as_os_str().to_os_string(),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+struct TempCleanDir(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for TempCleanDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Code-sign a macOS `.app` bundle via `codesign`.
+#[cfg(target_os = "macos")]
+pub fn codesign_bundle(app_path: &Path, identity: &str, entitlements: Option<&Path>) -> Result<()> {
+    use anyhow::bail;
+    use std::process::Command;
+
+    if identity.trim().is_empty() {
+        bail!("--codesign identity must not be empty");
+    }
+    if let Some(ent) = entitlements
+        && !ent.is_file()
+    {
+        bail!("--entitlements file not found: {}", ent.display());
+    }
+    let args = build_codesign_args(app_path, identity, entitlements);
+    let output = Command::new("codesign")
+        .args(&args)
+        .output()
+        .context("failed to execute `codesign`")?;
+    if !output.status.success() {
+        bail!(
+            "codesign failed ({}) for {}:\n{}",
+            output.status,
+            app_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn codesign_bundle(
+    _app_path: &Path,
+    _identity: &str,
+    _entitlements: Option<&Path>,
+) -> Result<()> {
+    anyhow::bail!("macOS code signing (--codesign) requires a macOS host")
+}
+
+/// Notarize and staple a macOS `.app` bundle (zipped via `ditto`) or `.dmg` image via `xcrun notarytool`.
+#[cfg(target_os = "macos")]
+pub fn notarize_path(path: &Path, keychain_profile: &str) -> Result<()> {
+    use anyhow::bail;
+    use std::process::Command;
+
+    let profile = keychain_profile.trim();
+    if profile.is_empty() {
+        bail!("--notarize-profile must not be empty");
+    }
+    let mut _tmp_guard = None;
+    let artifact = if path.is_dir() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fast-onepack-notarize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp_dir)?;
+        let zip_path = tmp_dir.join("bundle.zip");
+        let ditto_out = Command::new("ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(path)
+            .arg(&zip_path)
+            .output()
+            .context("failed to execute `ditto`")?;
+        if !ditto_out.status.success() {
+            bail!(
+                "ditto failed ({}) for {}:\n{}",
+                ditto_out.status,
+                path.display(),
+                String::from_utf8_lossy(&ditto_out.stderr).trim_end()
+            );
+        }
+        _tmp_guard = Some(TempCleanDir(tmp_dir));
+        zip_path
+    } else {
+        path.to_path_buf()
+    };
+
+    let submit_args = build_notarytool_args(&artifact, profile);
+    let submit_out = Command::new("xcrun")
+        .args(&submit_args)
+        .output()
+        .context("failed to execute `xcrun notarytool submit`")?;
+    if !submit_out.status.success() {
+        bail!(
+            "notarytool submit failed ({}) for {}:\n{}\n{}",
+            submit_out.status,
+            path.display(),
+            String::from_utf8_lossy(&submit_out.stdout).trim_end(),
+            String::from_utf8_lossy(&submit_out.stderr).trim_end()
+        );
+    }
+
+    let staple_args = build_stapler_args(path);
+    let staple_out = Command::new("xcrun")
+        .args(&staple_args)
+        .output()
+        .context("failed to execute `xcrun stapler staple`")?;
+    if !staple_out.status.success() {
+        bail!(
+            "stapler staple failed ({}) for {}:\n{}",
+            staple_out.status,
+            path.display(),
+            String::from_utf8_lossy(&staple_out.stderr).trim_end()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn notarize_path(_path: &Path, _keychain_profile: &str) -> Result<()> {
+    anyhow::bail!("macOS notarization (--notarize-profile) requires a macOS host")
+}
+
+/// Package a `.app` bundle into a compressed UDZO `.dmg` with an `/Applications` symlink.
+#[cfg(target_os = "macos")]
+pub fn create_dmg(app_path: &Path, dmg_path: &Path, volname: &str) -> Result<()> {
+    use anyhow::bail;
+    use std::process::Command;
+
+    if !app_path.is_dir() {
+        bail!(
+            "--dmg expects a .app bundle directory, got {}",
+            app_path.display()
+        );
+    }
+    let app_file_name = app_path
+        .file_name()
+        .with_context(|| format!("invalid .app bundle path: {}", app_path.display()))?;
+    let staging = std::env::temp_dir().join(format!(
+        "fast-onepack-dmg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&staging)?;
+    let _guard = TempCleanDir(staging.clone());
+
+    let dst_app = staging.join(app_file_name);
+    let ditto_out = Command::new("ditto")
+        .arg(app_path)
+        .arg(&dst_app)
+        .output()
+        .context("failed to stage .app bundle with `ditto`")?;
+    if !ditto_out.status.success() {
+        bail!(
+            "ditto failed ({}) staging {}:\n{}",
+            ditto_out.status,
+            app_path.display(),
+            String::from_utf8_lossy(&ditto_out.stderr).trim_end()
+        );
+    }
+    std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
+        .context("failed to create /Applications symlink in DMG staging dir")?;
+
+    if let Some(parent) = dmg_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let args = build_hdiutil_args(&staging, dmg_path, volname);
+    let output = Command::new("hdiutil")
+        .args(&args)
+        .output()
+        .context("failed to execute `hdiutil create`")?;
+    if !output.status.success() {
+        bail!(
+            "hdiutil create failed ({}) for {}:\n{}",
+            output.status,
+            dmg_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn create_dmg(_app_path: &Path, _dmg_path: &Path, _volname: &str) -> Result<()> {
+    anyhow::bail!("macOS DMG creation (--dmg) requires a macOS host")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +453,81 @@ mod tests {
         assert!(plist.contains("<string>2.1.0</string>"));
         assert!(plist.contains("<key>NSHighResolutionCapable</key>"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_codesign_notarytool_stapler_and_hdiutil_args() {
+        let app = Path::new("dist/Demo.app");
+        let ent = Path::new("entitlements.plist");
+        let adhoc: Vec<String> = build_codesign_args(app, "-", None)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            adhoc,
+            vec!["--force", "--deep", "--sign", "-", "dist/Demo.app"]
+        );
+
+        let devid: Vec<String> =
+            build_codesign_args(app, "Developer ID Application: Acme", Some(ent))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            devid,
+            vec![
+                "--force",
+                "--deep",
+                "--sign",
+                "Developer ID Application: Acme",
+                "--options",
+                "runtime",
+                "--entitlements",
+                "entitlements.plist",
+                "dist/Demo.app",
+            ]
+        );
+
+        let notary: Vec<String> = build_notarytool_args(Path::new("dist/Demo.dmg"), "acme-profile")
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            notary,
+            vec![
+                "notarytool",
+                "submit",
+                "dist/Demo.dmg",
+                "--keychain-profile",
+                "acme-profile",
+                "--wait",
+            ]
+        );
+
+        let staple: Vec<String> = build_stapler_args(app)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staple, vec!["stapler", "staple", "dist/Demo.app"]);
+
+        let hdi: Vec<String> =
+            build_hdiutil_args(Path::new("/tmp/stage"), Path::new("dist/Demo.dmg"), "Demo")
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            hdi,
+            vec![
+                "create",
+                "-volname",
+                "Demo",
+                "-srcfolder",
+                "/tmp/stage",
+                "-ov",
+                "-format",
+                "UDZO",
+                "dist/Demo.dmg",
+            ]
+        );
     }
 }

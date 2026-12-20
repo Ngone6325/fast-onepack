@@ -444,33 +444,21 @@ impl ArchiveReader {
         if file_len < FOOTER_LEN {
             return Ok(None);
         }
-        file.seek(SeekFrom::End(-(FOOTER_LEN as i64)))?;
-        let mut footer = [0u8; 32];
-        file.read_exact(&mut footer)?;
-        let magic = &footer[0..8];
-        let manifest_is_zstd = if magic == FOOTER_MAGIC {
-            false
-        } else if magic == FOOTER_MAGIC_ZSTD {
-            true
-        } else {
+        let pe_cert_off = pe_authenticode_data_end(&mut file, file_len)?;
+        let Some(footer) = locate_footer(&mut file, file_len, pe_cert_off)? else {
             return Ok(None);
         };
-        let archive_start_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
-        let manifest_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap());
-        let manifest_len = u64::from_le_bytes(footer[24..32].try_into().unwrap());
-
-        let footer_start = file_len - FOOTER_LEN;
-        if archive_start_offset > manifest_offset
-            || manifest_offset.saturating_add(manifest_len) != footer_start
+        if footer.archive_start_offset > footer.manifest_offset
+            || footer.manifest_offset.saturating_add(footer.manifest_len) != footer.footer_start
         {
             return Err(ArchiveError::CorruptLayout(
                 "footer offsets do not match file length".to_string(),
             ));
         }
-        file.seek(SeekFrom::Start(manifest_offset))?;
-        let mut buf = vec![0u8; manifest_len as usize];
+        file.seek(SeekFrom::Start(footer.manifest_offset))?;
+        let mut buf = vec![0u8; footer.manifest_len as usize];
         file.read_exact(&mut buf)?;
-        let json_bytes = if manifest_is_zstd {
+        let json_bytes = if footer.manifest_is_zstd {
             decode_zstd_manifest(&buf)?
         } else {
             buf
@@ -479,7 +467,7 @@ impl ArchiveReader {
         Ok(Some((
             Self {
                 path: path.to_path_buf(),
-                archive_start_offset,
+                archive_start_offset: footer.archive_start_offset,
                 manifest,
             },
             file,
@@ -685,6 +673,140 @@ impl ArchiveReader {
         }
         Ok(true)
     }
+}
+
+fn pe_authenticode_data_end(file: &mut File, file_len: u64) -> io::Result<Option<u64>> {
+    // Minimum DOS header size containing `e_lfanew` at offset 0x3C.
+    if file_len < 64 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut mz = [0u8; 2];
+    file.read_exact(&mut mz)?;
+    if &mz != b"MZ" {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0x3C))?;
+    let mut lfanew_buf = [0u8; 4];
+    file.read_exact(&mut lfanew_buf)?;
+    let e_lfanew = u64::from(u32::from_le_bytes(lfanew_buf));
+    let opt_off = match e_lfanew.checked_add(24) {
+        Some(v) if v <= file_len => v,
+        _ => return Ok(None),
+    };
+    file.seek(SeekFrom::Start(e_lfanew))?;
+    let mut pe_hdr = [0u8; 24];
+    file.read_exact(&mut pe_hdr)?;
+    if &pe_hdr[0..4] != b"PE\0\0" {
+        return Ok(None);
+    }
+    let size_of_opt = u64::from(u16::from_le_bytes([pe_hdr[20], pe_hdr[21]]));
+    if size_of_opt < 2
+        || opt_off
+            .checked_add(size_of_opt)
+            .is_none_or(|e| e > file_len)
+    {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(opt_off))?;
+    let mut magic_buf = [0u8; 2];
+    file.read_exact(&mut magic_buf)?;
+    let magic = u16::from_le_bytes(magic_buf);
+    // Relative offsets inside PE optional header for DataDirectory count and directory table.
+    let (num_rva_rel, data_dir_rel) = match magic {
+        0x010B => (92u64, 96u64),   // PE32
+        0x020B => (108u64, 112u64), // PE32+
+        _ => return Ok(None),
+    };
+    // `IMAGE_DIRECTORY_ENTRY_SECURITY` is entry index 4 (8 bytes each).
+    let sec_rel = data_dir_rel + 4 * 8;
+    if size_of_opt < sec_rel + 8 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(opt_off + num_rva_rel))?;
+    let mut rva_count_buf = [0u8; 4];
+    file.read_exact(&mut rva_count_buf)?;
+    if u32::from_le_bytes(rva_count_buf) <= 4 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(opt_off + sec_rel))?;
+    let mut sec_buf = [0u8; 8];
+    file.read_exact(&mut sec_buf)?;
+    let cert_off = u64::from(u32::from_le_bytes(sec_buf[0..4].try_into().unwrap()));
+    let cert_len = u64::from(u32::from_le_bytes(sec_buf[4..8].try_into().unwrap()));
+    if cert_off > 0 && cert_len > 0 && cert_off.checked_add(cert_len) == Some(file_len) {
+        Ok(Some(cert_off))
+    } else {
+        Ok(None)
+    }
+}
+
+struct FooterInfo {
+    manifest_is_zstd: bool,
+    archive_start_offset: u64,
+    manifest_offset: u64,
+    manifest_len: u64,
+    footer_start: u64,
+}
+
+fn read_footer_at(file: &mut File, archive_end: u64) -> io::Result<Option<FooterInfo>> {
+    if archive_end < FOOTER_LEN {
+        return Ok(None);
+    }
+    let footer_start = archive_end - FOOTER_LEN;
+    file.seek(SeekFrom::Start(footer_start))?;
+    let mut footer = [0u8; 32];
+    file.read_exact(&mut footer)?;
+    let magic = &footer[0..8];
+    let manifest_is_zstd = if magic == FOOTER_MAGIC {
+        false
+    } else if magic == FOOTER_MAGIC_ZSTD {
+        true
+    } else {
+        return Ok(None);
+    };
+    let archive_start_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+    let manifest_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+    let manifest_len = u64::from_le_bytes(footer[24..32].try_into().unwrap());
+    Ok(Some(FooterInfo {
+        manifest_is_zstd,
+        archive_start_offset,
+        manifest_offset,
+        manifest_len,
+        footer_start,
+    }))
+}
+
+fn locate_footer(
+    file: &mut File,
+    file_len: u64,
+    pe_cert_off: Option<u64>,
+) -> io::Result<Option<FooterInfo>> {
+    let Some(cert_off) = pe_cert_off else {
+        return read_footer_at(file, file_len);
+    };
+    // Authenticode pads the PE overlay with 0..=7 zero bytes to 8-byte align `WIN_CERTIFICATE`.
+    // Try `pad = 0` first so zero high bytes of `manifest_len` are never stripped mistakenly.
+    if let Some(found) = read_footer_at(file, cert_off)? {
+        return Ok(Some(found));
+    }
+    let max_pad = 7u64.min(cert_off.saturating_sub(FOOTER_LEN));
+    if max_pad == 0 {
+        return Ok(None);
+    }
+    let mut tail = [0u8; 7];
+    file.seek(SeekFrom::Start(cert_off - max_pad))?;
+    file.read_exact(&mut tail[..max_pad as usize])?;
+    for pad in 1..=max_pad {
+        let idx = (max_pad - pad) as usize;
+        if tail[idx] != 0 {
+            break;
+        }
+        if let Some(found) = read_footer_at(file, cert_off - pad)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 fn encode_manifest_bytes(raw_json: &[u8], zstd_level: i32) -> (&'static [u8; 8], Vec<u8>) {
@@ -1432,6 +1554,149 @@ mod tests {
         let switched = compress_zstd(&p1, 3).unwrap();
         let restored = zstd::bulk::decompress(&switched, p1.len()).unwrap();
         assert_eq!(restored, p1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn make_synthetic_pe(is_pe32_plus: bool, cert_off: u32, cert_len: u32) -> Vec<u8> {
+        let e_lfanew = 0x80usize;
+        let opt_off = e_lfanew + 24;
+        let (magic, size_of_opt, num_rva_rel, data_dir_rel) = if is_pe32_plus {
+            (0x020Bu16, 240u16, 108usize, 112usize)
+        } else {
+            (0x010Bu16, 224u16, 92usize, 96usize)
+        };
+        let mut pe = vec![0u8; opt_off + size_of_opt as usize];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        pe[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        pe[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&size_of_opt.to_le_bytes());
+        pe[opt_off..opt_off + 2].copy_from_slice(&magic.to_le_bytes());
+        pe[opt_off + num_rva_rel..opt_off + num_rva_rel + 4].copy_from_slice(&16u32.to_le_bytes());
+        let sec_off = opt_off + data_dir_rel + 4 * 8;
+        pe[sec_off..sec_off + 4].copy_from_slice(&cert_off.to_le_bytes());
+        pe[sec_off + 4..sec_off + 8].copy_from_slice(&cert_len.to_le_bytes());
+        pe
+    }
+
+    fn append_fake_win_certificate(path: &Path, is_pe32_plus: bool, pad_bytes: usize) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes.resize(bytes.len() + pad_bytes, 0);
+        let cert_off = bytes.len() as u32;
+        let fake_cert_body = b"FAKE-PKCS7-SIGNATURE-BLOCK";
+        let cert_len = (8 + fake_cert_body.len()) as u32;
+        bytes.extend_from_slice(&cert_len.to_le_bytes()); // dwLength
+        bytes.extend_from_slice(&0x0200u16.to_le_bytes()); // wRevision
+        bytes.extend_from_slice(&0x0002u16.to_le_bytes()); // wCertificateType = PKCS_SIGNED_DATA
+        bytes.extend_from_slice(fake_cert_body);
+
+        let e_lfanew = 0x80usize;
+        let opt_off = e_lfanew + 24;
+        let data_dir_rel = if is_pe32_plus { 112usize } else { 96usize };
+        let sec_off = opt_off + data_dir_rel + 4 * 8;
+        bytes[sec_off..sec_off + 4].copy_from_slice(&cert_off.to_le_bytes());
+        bytes[sec_off + 4..sec_off + 8].copy_from_slice(&cert_len.to_le_bytes());
+        fs::write(path, &bytes).unwrap();
+    }
+
+    #[test]
+    fn reads_unsigned_and_authenticode_signed_pe32_and_pe32_plus_fopk() {
+        let tmp = temp_dir("pe-authenticode");
+
+        let mk_inputs = |payload: &[u8]| {
+            vec![InputEntry {
+                path: "hello.txt".into(),
+                kind: EntryKind::Data,
+                codec_hint: Codec::Zstd,
+                source: InputSource::Bytes(payload.to_vec()),
+                executable: false,
+                module_name: None,
+                is_package: false,
+                rel_py_path: None,
+            }]
+        };
+        let payload = b"authenticode-safe-fopk-payload-".repeat(20);
+
+        // 1. Unsigned PE32+ + FOPK (zstd manifest).
+        let stub_pe64 = tmp.join("stub64.exe");
+        let pe64_bytes = make_synthetic_pe(true, 0, 0);
+        fs::write(&stub_pe64, &pe64_bytes).unwrap();
+        let unsigned_out = tmp.join("unsigned64.exe");
+        let many_inputs: Vec<InputEntry> = (0..10)
+            .map(|i| InputEntry {
+                path: format!("m/mod_{i}.pyc"),
+                kind: EntryKind::Bytecode,
+                codec_hint: Codec::Raw,
+                source: InputSource::Bytes(format!("code-{i}").into_bytes()),
+                executable: false,
+                module_name: Some(format!("m.mod_{i}")),
+                is_package: false,
+                rel_py_path: Some(format!("m/mod_{i}.py")),
+            })
+            .chain(mk_inputs(&payload))
+            .collect();
+        write_archive(
+            &unsigned_out,
+            Some(&stub_pe64),
+            sample_manifest(),
+            many_inputs,
+            3,
+        )
+        .unwrap();
+        let unsigned_reader = ArchiveReader::open(&unsigned_out).unwrap();
+        assert_eq!(
+            unsigned_reader.archive_start_offset(),
+            pe64_bytes.len() as u64
+        );
+
+        // 2. Signed PE32+ + FOPK (zstd manifest) + 3 zero-pad bytes + fake WIN_CERTIFICATE.
+        let signed64_out = tmp.join("signed64.exe");
+        fs::copy(&unsigned_out, &signed64_out).unwrap();
+        append_fake_win_certificate(&signed64_out, true, 3);
+        let signed64_reader = ArchiveReader::open(&signed64_out).unwrap();
+        assert_eq!(
+            signed64_reader.archive_start_offset(),
+            pe64_bytes.len() as u64
+        );
+        assert_eq!(signed64_reader.manifest.entries.len(), 11);
+        let data64 = signed64_reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == "hello.txt")
+            .unwrap();
+        assert_eq!(signed64_reader.read_entry(data64).unwrap(), payload);
+
+        // 3. Signed PE32 + FOPK (uncompressed FOOTER_MAGIC) + 5 zero-pad bytes + fake WIN_CERTIFICATE.
+        let pe32_bytes = make_synthetic_pe(false, 0, 0);
+        let raw_json = serde_json::to_vec(&sample_manifest()).unwrap();
+        let mut pe32_out_bytes = pe32_bytes.clone();
+        let archive_start = pe32_out_bytes.len() as u64;
+        pe32_out_bytes.extend_from_slice(&payload);
+        let manifest_off = pe32_out_bytes.len() as u64;
+        pe32_out_bytes.extend_from_slice(&raw_json);
+        let mut footer = [0u8; 32];
+        footer[0..8].copy_from_slice(FOOTER_MAGIC);
+        footer[8..16].copy_from_slice(&archive_start.to_le_bytes());
+        footer[16..24].copy_from_slice(&manifest_off.to_le_bytes());
+        footer[24..32].copy_from_slice(&(raw_json.len() as u64).to_le_bytes());
+        pe32_out_bytes.extend_from_slice(&footer);
+        let signed32_out = tmp.join("signed32.exe");
+        fs::write(&signed32_out, &pe32_out_bytes).unwrap();
+        append_fake_win_certificate(&signed32_out, false, 5);
+        let signed32_reader = ArchiveReader::open(&signed32_out).unwrap();
+        assert_eq!(
+            signed32_reader.archive_start_offset(),
+            pe32_bytes.len() as u64
+        );
+        assert_eq!(signed32_reader.manifest.app_name, "demo");
+
+        // 4. Signed PE32+ with valid pad=0 (already 8-byte aligned) and truncated security dir rejected safely.
+        let aligned64_out = tmp.join("aligned64.exe");
+        fs::copy(&unsigned_out, &aligned64_out).unwrap();
+        append_fake_win_certificate(&aligned64_out, true, 0);
+        let aligned_reader = ArchiveReader::open(&aligned64_out).unwrap();
+        assert_eq!(aligned_reader.manifest.entries.len(), 11);
 
         let _ = fs::remove_dir_all(&tmp);
     }

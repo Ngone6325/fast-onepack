@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -152,6 +152,18 @@ jobs:
           $json = Get-Content $report -Raw | ConvertFrom-Json
           Write-Host ($json | ConvertTo-Json -Compress)
           if (-not $json.ok -or $json.counter_text -ne "Clicks: 1") { throw "Unexpected tk-demo report" }
+      - name: End-to-end Tkinter .app bundle smoke test (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ./target/release/fast-onepack build examples/tkinter_demo/app.py \
+            --python "${{ matrix.python-version }}" \
+            --windowed --mode onedir --macos-bundle --name tk-demo \
+            --add-data examples/tkinter_demo/assets=assets
+          REPORT="$(pwd)/dist/tk-report.json"
+          ./dist/tk-demo.app/Contents/MacOS/tk-demo --smoke-test --report "$REPORT"
+          cat "$REPORT"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["ok"] and d["counter_text"] == "Clicks: 1", d' "$REPORT"
 
   smoke-py-versions:
     name: Smoke Python versions (${{ matrix.runner }})
