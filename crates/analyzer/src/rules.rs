@@ -167,6 +167,12 @@ mod tests {
         assert_eq!(rules.len(), 30);
         assert!(rules.iter().any(|r| r.name == "fastapi"));
         assert!(rules.iter().any(|r| r.name == "pydantic"));
+        let pydantic = rules.iter().find(|r| r.name == "pydantic").unwrap();
+        assert_eq!(
+            pydantic.triggers,
+            vec!["pydantic", "pydantic_core", "fastapi"]
+        );
+        assert_eq!(pydantic.include_libs_dirs, vec!["pydantic_core.libs"]);
         assert!(rules.iter().any(|r| r.name == "uvicorn"));
         assert!(rules.iter().any(|r| r.name == "fast_logd"));
         assert!(rules.iter().any(|r| r.name == "fast_gmssld"));

@@ -1,6 +1,7 @@
 name = "pydantic"
-triggers = ["pydantic", "fastapi"]
+triggers = ["pydantic", "pydantic_core", "fastapi"]
 # Pydantic v2 relies on `_dynamic_imports` + `__getattr__`, so collect both packages whole.
+# musllinux auditwheel builds vendor `libgcc_s-*.so.1` inside sibling `pydantic_core.libs/`.
 include_packages = [
     "pydantic",
     "pydantic_core",
@@ -8,6 +9,7 @@ include_packages = [
     "typing_extensions",
     "typing_inspection",
 ]
+include_libs_dirs = ["pydantic_core.libs"]
 hidden_imports = [
     "pydantic._internal",
     "pydantic_core._pydantic_core",
