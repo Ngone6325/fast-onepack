@@ -6,9 +6,11 @@ use goblin::Object;
 const VCREDIST_DLLS: &[&str] = &[
     "vcruntime140.dll",
     "vcruntime140_1.dll",
+    "vcruntime140_threads.dll",
     "msvcp140.dll",
     "msvcp140_1.dll",
     "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll",
     "msvcp140_codecvt_ids.dll",
     "concrt140.dll",
 ];
@@ -185,6 +187,8 @@ fn is_windows_system_dll(name: &str) -> bool {
             | "wsock32.dll"
             | "wininet.dll"
             | "ncrypt.dll"
+            | "wintrust.dll"
+            | "imagehlp.dll"
     )
 }
 
@@ -236,9 +240,11 @@ mod tests {
         for dll in [
             "vcruntime140.dll",
             "VCRUNTIME140_1.DLL",
+            "vcruntime140_threads.dll",
             "msvcp140.dll",
             "MSVCP140_1.dll",
             "msvcp140_2.dll",
+            "msvcp140_atomic_wait.dll",
             "msvcp140_codecvt_ids.dll",
             "CONCRT140.DLL",
         ] {
@@ -313,6 +319,10 @@ mod tests {
             "wininet.dll",
             "WININET.dll",
             "ncrypt.dll",
+            "wintrust.dll",
+            "WINTRUST.DLL",
+            "imagehlp.dll",
+            "IMAGEHLP.DLL",
         ] {
             assert!(is_windows_system_dll(dll), "expected system DLL: {dll}");
         }

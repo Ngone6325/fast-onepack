@@ -1235,7 +1235,7 @@ fn collect_source_assets(
     }
 }
 
-/// Filter non-runtime source/typing/agent files when collecting whole packages from `site-packages`.
+/// Filter non-runtime source/typing/agent/link-library files when collecting whole packages from `site-packages`.
 /// Keeps `cffi/*.h` because `cffi.recompiler` reads those headers when invoked at runtime.
 fn is_non_runtime_package_asset(rel_slash: &str) -> bool {
     let lower = rel_slash.to_ascii_lowercase();
@@ -1258,6 +1258,7 @@ fn is_non_runtime_package_asset(rel_slash: &str) -> bool {
         || lower.ends_with(".c")
         || lower.ends_with(".map")
         || lower.ends_with(".pdb")
+        || lower.ends_with(".lib")
     {
         return true;
     }
@@ -2710,6 +2711,9 @@ mod tests {
         ));
         assert!(is_non_runtime_package_asset("foo/bar.pdb"));
         assert!(is_non_runtime_package_asset("foo/BAR.PDB"));
+        assert!(is_non_runtime_package_asset("torch/lib/fbgemm.lib"));
+        assert!(is_non_runtime_package_asset("torch/lib/C10.LIB"));
+        assert!(!is_non_runtime_package_asset("torch/lib/torch_cpu.dll"));
         assert!(!is_non_runtime_package_asset("cffi/parse_c_type.h"));
         assert!(!is_non_runtime_package_asset(
             "lxml/isoschematron/resources/iso-schematron.xsl"

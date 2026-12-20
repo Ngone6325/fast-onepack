@@ -168,6 +168,15 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
         include_str!("../../../rules/gunicorn.toml"),
     ),
     ("pyarrow.toml", include_str!("../../../rules/pyarrow.toml")),
+    (
+        "streamlit.toml",
+        include_str!("../../../rules/streamlit.toml"),
+    ),
+    ("torch.toml", include_str!("../../../rules/torch.toml")),
+    (
+        "playwright.toml",
+        include_str!("../../../rules/playwright.toml"),
+    ),
 ];
 
 /// Load all built-in declarative rules compiled into the binary.
@@ -204,7 +213,7 @@ mod tests {
     #[test]
     fn builtin_rules_parse_cleanly() {
         let rules = load_builtin_rules().unwrap();
-        assert_eq!(rules.len(), 43);
+        assert_eq!(rules.len(), 46);
         assert!(rules.iter().any(|r| r.name == "fastapi"));
         assert!(rules.iter().any(|r| r.name == "pydantic"));
         let pydantic = rules.iter().find(|r| r.name == "pydantic").unwrap();
@@ -644,6 +653,98 @@ mod tests {
         assert_eq!(
             pyarrow.exclude_asset_prefixes,
             vec!["pyarrow/include/", "pyarrow/tests/", "pyarrow/src/"]
+        );
+
+        let streamlit = rules.iter().find(|r| r.name == "streamlit").unwrap();
+        assert_eq!(streamlit.triggers, vec!["streamlit"]);
+        for pkg in [
+            "streamlit",
+            "altair",
+            "pydeck",
+            "jsonschema",
+            "jsonschema_specifications",
+            "referencing",
+            "rpds",
+            "narwhals",
+            "websockets",
+            "python_multipart",
+            "itsdangerous",
+            "watchdog",
+        ] {
+            assert!(streamlit.include_packages.iter().any(|p| p == pkg));
+        }
+        assert_eq!(
+            streamlit.hidden_imports,
+            vec![
+                "streamlit.web.cli",
+                "streamlit.web.server.starlette.starlette_server",
+                "uvicorn.protocols.websockets.websockets_sansio_impl",
+            ]
+        );
+        for di in [
+            "streamlit",
+            "altair",
+            "pydeck",
+            "jsonschema",
+            "jsonschema-specifications",
+            "referencing",
+            "rpds-py",
+            "narwhals",
+            "websockets",
+            "uvicorn",
+            "python-multipart",
+            "itsdangerous",
+            "watchdog",
+            "protobuf",
+            "attrs",
+            "packaging",
+            "typing-extensions",
+        ] {
+            assert!(streamlit.include_dist_info.iter().any(|d| d == di));
+        }
+        assert_eq!(
+            streamlit.exclude_modules,
+            vec!["streamlit.testing", "jsonschema.benchmarks"]
+        );
+        assert_eq!(
+            streamlit.exclude_asset_prefixes,
+            vec!["streamlit/testing/", "jsonschema/benchmarks/"]
+        );
+
+        let torch = rules.iter().find(|r| r.name == "torch").unwrap();
+        assert_eq!(torch.triggers, vec!["torch"]);
+        assert_eq!(torch.include_packages, vec!["torch", "torchgen"]);
+        assert_eq!(torch.include_dist_info, vec!["torch"]);
+        assert!(torch.exclude_modules.is_empty());
+        assert_eq!(
+            torch.exclude_asset_prefixes,
+            vec!["torch/include/", "torch/share/cmake/"]
+        );
+        for src in [
+            "torch/compiler/config.py",
+            "torch/distributed/config.py",
+            "torch/fx/experimental/_config.py",
+            "torch/utils/serialization/config.py",
+            "torch/_dynamo/config.py",
+            "torch/_export/config.py",
+            "torch/_functorch/config.py",
+            "torch/_inductor/config.py",
+            "torch/_inductor/config_comms.py",
+        ] {
+            assert!(torch.include_source_assets.iter().any(|p| p == src));
+        }
+
+        let playwright = rules.iter().find(|r| r.name == "playwright").unwrap();
+        assert_eq!(playwright.triggers, vec!["playwright"]);
+        assert_eq!(playwright.include_packages, vec!["playwright"]);
+        assert_eq!(playwright.hidden_imports, vec!["greenlet"]);
+        assert_eq!(playwright.include_dist_info, vec!["playwright", "greenlet"]);
+        assert_eq!(
+            playwright.exclude_asset_prefixes,
+            vec![
+                "playwright/driver/package/types/",
+                "playwright/_impl/__pyinstaller/",
+            ]
         );
     }
 

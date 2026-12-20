@@ -1,0 +1,12 @@
+name = "playwright"
+triggers = ["playwright"]
+# Bundle Node driver assets under `playwright/driver/` while trimming TypeScript defs and PyInstaller hooks.
+# Note: `_impl/transport.py` defaults `PLAYWRIGHT_BROWSERS_PATH=0` when `sys.frozen` is True;
+# callers using the system browser cache should set `PLAYWRIGHT_BROWSERS_PATH` explicitly.
+include_packages = ["playwright"]
+hidden_imports = ["greenlet"]
+include_dist_info = ["playwright", "greenlet"]
+exclude_asset_prefixes = [
+    "playwright/driver/package/types/",
+    "playwright/_impl/__pyinstaller/",
+]

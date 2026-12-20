@@ -1,0 +1,44 @@
+name = "streamlit"
+triggers = ["streamlit"]
+# Streamlit 1.68 runs on Starlette + Uvicorn + websockets (sansio) + python-multipart + itsdangerous.
+# Watchdog is imported lazily on non-Darwin platforms; missing packages are skipped safely.
+include_packages = [
+    "streamlit",
+    "altair",
+    "pydeck",
+    "jsonschema",
+    "jsonschema_specifications",
+    "referencing",
+    "rpds",
+    "narwhals",
+    "websockets",
+    "python_multipart",
+    "itsdangerous",
+    "watchdog",
+]
+hidden_imports = [
+    "streamlit.web.cli",
+    "streamlit.web.server.starlette.starlette_server",
+    "uvicorn.protocols.websockets.websockets_sansio_impl",
+]
+include_dist_info = [
+    "streamlit",
+    "altair",
+    "pydeck",
+    "jsonschema",
+    "jsonschema-specifications",
+    "referencing",
+    "rpds-py",
+    "narwhals",
+    "websockets",
+    "uvicorn",
+    "python-multipart",
+    "itsdangerous",
+    "watchdog",
+    "protobuf",
+    "attrs",
+    "packaging",
+    "typing-extensions",
+]
+exclude_modules = ["streamlit.testing", "jsonschema.benchmarks"]
+exclude_asset_prefixes = ["streamlit/testing/", "jsonschema/benchmarks/"]

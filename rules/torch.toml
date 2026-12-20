@@ -1,0 +1,21 @@
+name = "torch"
+triggers = ["torch"]
+# Keep `torch.testing` (imported by `torch/library.py` on `import torch`) and `torch/bin/`
+# (Unix needs `torch_shm_manager`). MSVC `.lib` files inside `torch/lib/` are stripped globally
+# by `is_non_runtime_package_asset` while preserving runtime DLLs.
+# Keep config modules that call `torch.utils._config_module.install_config_module()`, which
+# runs `inspect.getsource(module)` at import time.
+include_packages = ["torch", "torchgen"]
+include_dist_info = ["torch"]
+exclude_asset_prefixes = ["torch/include/", "torch/share/cmake/"]
+include_source_assets = [
+    "torch/compiler/config.py",
+    "torch/distributed/config.py",
+    "torch/fx/experimental/_config.py",
+    "torch/utils/serialization/config.py",
+    "torch/_dynamo/config.py",
+    "torch/_export/config.py",
+    "torch/_functorch/config.py",
+    "torch/_inductor/config.py",
+    "torch/_inductor/config_comms.py",
+]
