@@ -828,6 +828,7 @@ fn extract_pbs_tarball(tar_gz: &Path, dest_dir: &Path, target: &str) -> Result<(
     let gz = GzDecoder::new(io::BufReader::with_capacity(1 << 20, file));
     let mut archive = TarArchive::new(gz);
     let record_unix_sidecars = needs_unix_sidecars(target);
+    #[cfg_attr(unix, allow(unused_mut))]
     let mut symlinks: BTreeMap<String, String> = BTreeMap::new();
     let mut exec_modes: BTreeSet<String> = BTreeSet::new();
 
