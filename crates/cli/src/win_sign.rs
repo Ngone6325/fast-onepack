@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 pub const DEFAULT_SIGN_PASSWORD_ENV: &str = "FAST_ONEPACK_PFX_PASSWORD";
 
 /// Configuration passed to `signtool.exe sign`.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct SignOptions<'a> {
     pub pfx: Option<&'a Path>,
