@@ -1784,81 +1784,6 @@ impl OnepackApp {
         }
     }
 
-    fn render_sidebar_summary_card(&self, s: &'static Strings, p: Palette) -> impl IntoElement {
-        let latest = self.history.first();
-        let (title, big_val, sub_val, accent_color) = if let Some(item) = latest {
-            let size_text = item
-                .size_bytes
-                .map(format_bytes)
-                .unwrap_or_else(|| item.app_name.clone());
-            let sub = if item.success {
-                let elapsed = format!("{} {:.2}s", s.card_elapsed_prefix, item.elapsed_secs);
-                if item.verified {
-                    format!("{elapsed} · {}", s.card_verified)
-                } else {
-                    elapsed
-                }
-            } else {
-                format!("{:.2}s · {}", item.elapsed_secs, s.card_build_failed)
-            };
-            let color = if item.success { p.emerald } else { p.rose };
-            (s.card_latest_build, size_text, sub, color)
-        } else {
-            (
-                s.card_rules_title,
-                s.card_rules_value.to_string(),
-                s.card_rules_sub.to_string(),
-                p.emerald,
-            )
-        };
-
-        v_flex()
-            .w_full()
-            .p_3()
-            .gap_1()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(p.sidebar_active_border)
-            .bg(p.sidebar_active_bg)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(p.ink_muted)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.ink)
-                    .truncate()
-                    .child(big_val),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(accent_color)
-                    .truncate()
-                    .child(sub_val),
-            )
-            // Subtle calm horizontal emerald accent line (echoing magpie's bottom-left chart)
-            .child(
-                div()
-                    .mt_1p5()
-                    .w_full()
-                    .h(px(2.))
-                    .rounded_full()
-                    .bg(p.hairline)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(if latest.is_some() { 0.82 } else { 0.58 }))
-                            .rounded_full()
-                            .bg(accent_color),
-                    ),
-            )
-    }
-
     fn render_sidebar(
         &self,
         s: &'static Strings,
@@ -1952,9 +1877,6 @@ impl OnepackApp {
                     .pt_2()
                     .pb_3()
                     .gap_2()
-                    .when(!collapsed, |el| {
-                        el.child(self.render_sidebar_summary_card(s, p))
-                    })
                     .child(self.render_sidebar_item(
                         NavView::Settings,
                         "nav-settings",
