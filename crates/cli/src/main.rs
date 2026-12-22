@@ -53,6 +53,9 @@ enum Commands {
     Inspect {
         /// Path to `.fopk`, `.exe`, or Linux binary.
         path: PathBuf,
+        /// Emit structured JSON output instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Manage cached `astral-sh/python-build-standalone` runtimes.
     Runtime {
@@ -368,7 +371,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Build(args) => cmd_build(*args),
-        Commands::Inspect { path } => cmd_inspect(&path),
+        Commands::Inspect { path, json } => cmd_inspect(&path, json),
         Commands::Runtime { action } => cmd_runtime(action),
         Commands::Cache { action } => cmd_cache(action),
         Commands::Init {
@@ -457,10 +460,130 @@ fn cmd_cache(action: CacheAction) -> Result<()> {
     Ok(())
 }
 
-fn cmd_inspect(path: &Path) -> Result<()> {
+#[derive(Debug, serde::Serialize)]
+struct InspectGroup {
+    kind: String,
+    count: usize,
+    raw_bytes: u64,
+    packed_bytes: u64,
+    ratio: f64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct InspectEntry {
+    path: String,
+    kind: String,
+    raw_bytes: u64,
+    packed_bytes: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct InspectReport {
+    app_name: String,
+    mode: String,
+    target: String,
+    python_version: String,
+    python_rel_exe: String,
+    entry_kind: String,
+    entry: String,
+    runtime_hash: String,
+    extract_hash: String,
+    stub_offset: u64,
+    entries_total: usize,
+    groups: Vec<InspectGroup>,
+    entries: Vec<InspectEntry>,
+}
+
+fn entry_kind_label(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Runtime => "runtime",
+        EntryKind::Native => "native",
+        EntryKind::Data => "data",
+        EntryKind::VirtualData => "virtual",
+        EntryKind::Bytecode => "bytecode",
+    }
+}
+
+fn pack_mode_label(mode: PackMode) -> &'static str {
+    match mode {
+        PackMode::Onefile => "onefile",
+        PackMode::Onedir => "onedir",
+    }
+}
+
+fn entrypoint_kind_label(kind: EntrypointKind) -> &'static str {
+    match kind {
+        EntrypointKind::Asgi => "asgi",
+        EntrypointKind::Module => "module",
+        EntrypointKind::Script => "script",
+    }
+}
+
+fn build_inspect_report(m: &Manifest, stub_offset: u64) -> InspectReport {
+    let mut group_acc: [(EntryKind, &str, usize, u64, u64); 5] = [
+        (EntryKind::Runtime, "runtime", 0, 0, 0),
+        (EntryKind::Native, "native", 0, 0, 0),
+        (EntryKind::Data, "data", 0, 0, 0),
+        (EntryKind::VirtualData, "virtual", 0, 0, 0),
+        (EntryKind::Bytecode, "bytecode", 0, 0, 0),
+    ];
+    let mut entries = Vec::with_capacity(m.entries.len());
+    for e in &m.entries {
+        if let Some(g) = group_acc.iter_mut().find(|g| g.0 == e.kind) {
+            g.2 += 1;
+            g.3 += e.uncompressed_len;
+            g.4 += e.compressed_len;
+        }
+        entries.push(InspectEntry {
+            path: e.path.clone(),
+            kind: entry_kind_label(e.kind).to_string(),
+            raw_bytes: e.uncompressed_len,
+            packed_bytes: e.compressed_len,
+        });
+    }
+    let groups = group_acc
+        .into_iter()
+        .map(|(_, name, count, raw_bytes, packed_bytes)| {
+            let ratio = if raw_bytes > 0 {
+                packed_bytes as f64 / raw_bytes as f64 * 100.0
+            } else {
+                0.0
+            };
+            InspectGroup {
+                kind: name.to_string(),
+                count,
+                raw_bytes,
+                packed_bytes,
+                ratio,
+            }
+        })
+        .collect();
+    InspectReport {
+        app_name: m.app_name.clone(),
+        mode: pack_mode_label(m.mode).to_string(),
+        target: m.target.clone(),
+        python_version: m.python_version.clone(),
+        python_rel_exe: m.python_rel_exe.clone(),
+        entry_kind: entrypoint_kind_label(m.entry_kind).to_string(),
+        entry: m.entry.clone(),
+        runtime_hash: m.runtime_hash.clone(),
+        extract_hash: m.extract_hash.clone(),
+        stub_offset,
+        entries_total: m.entries.len(),
+        groups,
+        entries,
+    }
+}
+
+fn cmd_inspect(path: &Path, json: bool) -> Result<()> {
     let reader = ArchiveReader::open(path)
         .with_context(|| format!("failed to open FOPK archive {}", path.display()))?;
     let m = &reader.manifest;
+    if json {
+        let report = build_inspect_report(m, reader.archive_start_offset());
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     println!("app_name      : {}", m.app_name);
     println!("mode          : {:?}", m.mode);
     println!("target        : {}", m.target);
@@ -3294,5 +3417,104 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_report_serializes_expected_json_shape() {
+        use fast_onepack_archive::ArchiveEntry;
+
+        let manifest = Manifest {
+            format_version: 1,
+            app_name: "demo-app".to_string(),
+            mode: PackMode::Onefile,
+            target: "x86_64-pc-windows-msvc".to_string(),
+            python_version: "3.12.16".to_string(),
+            python_rel_exe: "python.exe".to_string(),
+            runtime_hash: "rt_hash".to_string(),
+            extract_hash: "ex_hash".to_string(),
+            entry_kind: EntrypointKind::Asgi,
+            entry: "app:app".to_string(),
+            default_host: "127.0.0.1".to_string(),
+            default_port: 8000,
+            uvicorn_options: Vec::new(),
+            splash_image: None,
+            entries: vec![
+                ArchiveEntry {
+                    path: "python312.dll".to_string(),
+                    kind: EntryKind::Runtime,
+                    codec: Codec::Zstd,
+                    offset: 0,
+                    compressed_len: 500,
+                    uncompressed_len: 1000,
+                    executable: false,
+                    symlink_target: None,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+                ArchiveEntry {
+                    path: "app.pyc".to_string(),
+                    kind: EntryKind::Bytecode,
+                    codec: Codec::Zlib,
+                    offset: 500,
+                    compressed_len: 120,
+                    uncompressed_len: 300,
+                    executable: false,
+                    symlink_target: None,
+                    module_name: Some("app".to_string()),
+                    is_package: false,
+                    rel_py_path: Some("app.py".to_string()),
+                },
+                ArchiveEntry {
+                    path: "pkg-1.0.dist-info/METADATA".to_string(),
+                    kind: EntryKind::VirtualData,
+                    codec: Codec::Zstd,
+                    offset: 620,
+                    compressed_len: 40,
+                    uncompressed_len: 100,
+                    executable: false,
+                    symlink_target: None,
+                    module_name: None,
+                    is_package: false,
+                    rel_py_path: None,
+                },
+            ],
+        };
+
+        let report = build_inspect_report(&manifest, 123_456);
+        let json_str = serde_json::to_string_pretty(&report).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        assert_eq!(val["app_name"], "demo-app");
+        assert_eq!(val["mode"], "onefile");
+        assert_eq!(val["target"], "x86_64-pc-windows-msvc");
+        assert_eq!(val["python_version"], "3.12.16");
+        assert_eq!(val["python_rel_exe"], "python.exe");
+        assert_eq!(val["entry_kind"], "asgi");
+        assert_eq!(val["entry"], "app:app");
+        assert_eq!(val["runtime_hash"], "rt_hash");
+        assert_eq!(val["extract_hash"], "ex_hash");
+        assert_eq!(val["stub_offset"], 123_456);
+        assert_eq!(val["entries_total"], 3);
+
+        let groups = val["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 5);
+        assert_eq!(groups[0]["kind"], "runtime");
+        assert_eq!(groups[0]["count"], 1);
+        assert_eq!(groups[0]["raw_bytes"], 1000);
+        assert_eq!(groups[0]["packed_bytes"], 500);
+        assert!((groups[0]["ratio"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(groups[3]["kind"], "virtual");
+        assert_eq!(groups[3]["count"], 1);
+        assert_eq!(groups[4]["kind"], "bytecode");
+        assert_eq!(groups[4]["count"], 1);
+
+        let entries = val["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["path"], "python312.dll");
+        assert_eq!(entries[0]["kind"], "runtime");
+        assert_eq!(entries[0]["raw_bytes"], 1000);
+        assert_eq!(entries[0]["packed_bytes"], 500);
+        assert_eq!(entries[2]["kind"], "virtual");
     }
 }

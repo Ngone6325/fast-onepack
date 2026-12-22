@@ -26,11 +26,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude fast-onepack-gui --all-targets -- -D warnings
       - name: Run Rust unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude fast-onepack-gui
       - name: Build release binaries
-        run: cargo build --workspace --release
+        run: cargo build --workspace --exclude fast-onepack-gui --release
       - name: Upload Linux x64 stub for cross-pack smoke test
         if: matrix.runner == 'ubuntu-latest'
         uses: actions/upload-artifact@v4
@@ -63,7 +63,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build release binaries
-        run: cargo build --workspace --release
+        run: cargo build --workspace --exclude fast-onepack-gui --release
       - name: End-to-end FastAPI + Pydantic smoke test (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -178,7 +178,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --workspace --release
+        run: cargo build --workspace --exclude fast-onepack-gui --release
       - name: Smoke test Python 3.10/3.14/3.15/3.14t/3.15t (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -542,3 +542,29 @@ jobs:
             wait "$PID" 2>/dev/null || true
             trap - EXIT
           '
+
+  gui:
+    name: GUI (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Clippy (GUI)
+        run: cargo clippy -p fast-onepack-gui --all-targets -- -D warnings
+      - name: Run GUI unit tests
+        run: cargo test -p fast-onepack-gui
+      - name: Build release GUI binary
+        run: cargo build -p fast-onepack-gui --release
