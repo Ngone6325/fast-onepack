@@ -8,7 +8,7 @@ Fast Rust-powered general Python packager for **desktop GUIs (Tkinter, CustomTki
 
 - **Standard (GIL)**: Python **`3.10`–`3.15`** (`3.10` automatically resolves from PBS fallback tag `20261009` since PBS dropped `3.10` after that release, freezing `abc`/`codecs`/`io` alongside `encodings*` for zero-file boot and falling back to `_VirtualResourceReader` where `importlib.resources.readers` is absent).
 - **Free-threaded (no-GIL)**: Python **`3.14t`** and **`3.15t`** (isolated cache dirs and `python3XXt` / `libpython3.XXt` resolution, `--venv` auto-detection via `Py_GIL_DISABLED`, `Py_GIL_DISABLED` `PyModuleDef` ABI layout, and `PyUnstable_Module_SetGIL` keeping `sys._is_gil_enabled() == False`).
-- **Embedding ABI & CI matrix (`v0.4.0+`)**: Initializes `3.14+` (incl. `3.14t`/`3.15t`) via opaque PEP 741 `PyInitConfig` (`PyInitConfig_AddModule`, `Py_InitializeFromInitConfig`) and `3.10`–`3.13` via `PyPreConfig`/`PyConfig` (`Py_PreInitialize`, `Py_InitializeFromConfig`) with zero deprecated global init APIs (`Py_SetProgramName`, `Py_SetPythonHome`, `PySys_SetArgvEx`, `Py_UTF8Mode`, `Py_NoSiteFlag`, `Py_NoUserSiteDirectory`, `Py_UnbufferedStdioFlag`). Tested across a **26-job** CI matrix (`rust` incl. `windows-11-arm`, `smoke` on `3.11`–`3.13` incl. macOS Tkinter `.app` bundle smoke tests, `smoke-py-versions` on `3.10`/`3.14`/`3.15`/`3.14t`/`3.15t`, `stub-musl-x64` on `alpine:3.23`, `cross-pack-build` & `cross-pack-run` Windows → Linux x64, plus `cross-pack-musl-build` & `cross-pack-musl-run` Windows → Alpine `3.21`) with **120** Rust unit tests covering Windows x64, Windows ARM64 (`aarch64-pc-windows-msvc`), Linux x64/ARM64 (`glibc` & `musl`), and macOS ARM64 (`v0.8.0` is live with **8** platform archives + `SHA256SUMS` — **9** assets total, including `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` built on `alpine:3.23`).
+- **Embedding ABI & CI matrix (`v0.4.0+`)**: Initializes `3.14+` (incl. `3.14t`/`3.15t`) via opaque PEP 741 `PyInitConfig` (`PyInitConfig_AddModule`, `Py_InitializeFromInitConfig`) and `3.10`–`3.13` via `PyPreConfig`/`PyConfig` (`Py_PreInitialize`, `Py_InitializeFromConfig`) with zero deprecated global init APIs (`Py_SetProgramName`, `Py_SetPythonHome`, `PySys_SetArgvEx`, `Py_UTF8Mode`, `Py_NoSiteFlag`, `Py_NoUserSiteDirectory`, `Py_UnbufferedStdioFlag`). Tested across a **31-job** CI matrix (`rust` incl. `windows-11-arm`, `gui` on `ubuntu-latest`/`ubuntu-24.04-arm`/`windows-latest`/`windows-11-arm`/`macos-latest`, `smoke` on `3.11`–`3.13` incl. macOS Tkinter `.app` bundle smoke tests, `smoke-py-versions` on `3.10`/`3.14`/`3.15`/`3.14t`/`3.15t`, `stub-musl-x64` on `alpine:3.23`, `cross-pack-build` & `cross-pack-run` Windows → Linux x64, plus `cross-pack-musl-build` & `cross-pack-musl-run` Windows → Alpine `3.21`) with **132** Rust unit tests (**121** non-GUI + **11** GUI) covering Windows x64, Windows ARM64 (`aarch64-pc-windows-msvc`), Linux x64/ARM64 (`glibc` & `musl`), and macOS ARM64 (`v0.8.0` is live with **8** platform archives + `SHA256SUMS` — **9** assets total; the next release adds **6** desktop GUI archives for **14** archives + `SHA256SUMS` = **15** assets).
 
 ## Workspace Layout
 
@@ -18,7 +18,8 @@ crates/
 ├── runtime/   # Auto downloader, SHA256SUMS verifier, cache, and import-aware trimmer for python-build-standalone
 ├── analyzer/  # Parallel Python import scanner + TOML declarative rules + PE/ELF/Mach-O dep inspector (goblin)
 ├── stub/      # Embedded-CPython Rust launchers: console (`fast-onepack-stub`) & Windows GUI (`fast-onepack-stubw`)
-└── cli/       # `fast-onepack` CLI (`build`, `inspect`, `runtime`, `cache`, `init`, `doctor`)
+├── cli/       # `fast-onepack` CLI (`build`, `inspect [--json]`, `runtime`, `cache`, `init`, `doctor [--json]`)
+└── gui/       # `fast-onepack-gui` desktop app (`gpui-kit = "1.1.0"`, standalone wrapper around the CLI)
 rules/         # 46 embedded rules (GUI, web/cloud, office/PDF, AI/ML, data/CV, DB, crypto, Win32, browser)
 ```
 
@@ -67,9 +68,23 @@ fast-onepack init
 fast-onepack doctor
 fast-onepack doctor --json
 
-# Inspect archive size breakdown & content hashes
+# Inspect archive size breakdown & content hashes (optional --json)
 fast-onepack inspect dist/demo-api.exe
+fast-onepack inspect --json dist/demo-api.exe
+
+# Build and launch the optional desktop GUI
+cargo build -p fast-onepack-gui --release
+./target/release/fast-onepack-gui
 ```
+
+## Desktop GUI (`fast-onepack-gui`)
+
+Optional cross-platform desktop frontend in `crates/gui`, built with `gpui-kit = "1.1.0"` as a thin wrapper invoking the `fast-onepack` CLI (zero `fast-onepack-*`, `zstd-sys`, `ureq`, or `ring` dependencies; **zero CLI/`musl` bloat** — `fast-onepack.exe` stays **`6.24 MiB`** while `fast-onepack-gui.exe` is **`23.04 MiB`** on Windows).
+
+- **Design & layout**: Calm `magpie`-inspired minimal UI defaulting to **Light** theme with instant **Light/Dark** toggle, immersive frameless **`42px`** titlebar (client-side window controls on Windows/Linux, traffic-light inset on macOS), collapsible sidebar, **`zh-CN`/`EN`** switcher, and progressive disclosure (**Advanced Options** / `高级选项` collapsed by default, exposing all `BuildConfig` options under `General`/`Windows`/`Linux`/`macOS` tabs).
+- **5 scrollable views**: Full vertical scrolling across **Build**, **Config**, **Inspect** (via `fast-onepack inspect --json`), **Doctor** (via `fast-onepack doctor --json`), and **Settings**, plus presets, live streaming logs with cancel, and persistent recent-build history.
+- **Local state**: Persists preferences and up to 20 recent builds to `<data_local>/fast-onepack/gui-settings.json` and `gui-history.json`.
+- **Separate release packaging**: `release.yml` excludes `fast-onepack-gui` from CLI/`musl` builds and ships separate 6-platform desktop archives (`fast-onepack-gui-<target>.{zip|tar.gz}` for Windows/Linux-glibc/macOS `x86_64` & `aarch64`), giving **14** archives + `SHA256SUMS` (**15** assets) on the next release.
 
 ## One-Command Cross-Platform Packaging (`uv`)
 
@@ -116,6 +131,7 @@ Verified cross-pack results (Windows 11 x64 host → target, `examples/fastapi_d
 
 - `fast-onepack init [PATH] [--entry <PATH>] [--name <NAME>] [--kind <script|asgi|gui>] [--force]`: Scaffold a commented `fast-onepack.toml` strictly matching config schema (auto-detects entrypoint, `asgi`/`gui`/`script` kind, sanitized dir name, `.venv`, `requirements.txt`, and `pyproject.toml`; refuses overwrite without `--force`).
 - `fast-onepack doctor [--json] [--target <TRIPLE>]`: Local environment check (`[ok]` / `[warn]` / `[info]` / `[miss]` or JSON via `--json`) covering CLI version, host/target triple support, cache root, cached PBS runtimes & stubs, `uv`, `.venv` Python version/ABI, and host toolchain (`signtool.exe` / VC++ redist DLLs on Windows; `appimagetool` / `docker` / `ldd` on Linux; `codesign` / `xcrun` / `hdiutil` on macOS).
+- `fast-onepack inspect <PATH> [--json]`: Inspect archive size breakdown, entry kinds, and content hashes (structured JSON via `--json`, consumed by `fast-onepack-gui`).
 - `--config PATH`: Explicit path to `fast-onepack.toml` or `pyproject.toml` (`[tool.fast-onepack]`).
 - `--profile NAME`: Select a `[profiles.<name>]` override table from the active config file.
 - `--windowed` (aliases `--noconsole`, `--gui`): Uses `fast-onepack-stubw.exe` (PE GUI subsystem, no console window) on Windows and installs safe no-op `stdout`/`stderr` writers when streams are detached.

@@ -9,7 +9,7 @@
 - **零 Python→C 编译后端**：跳过 `gcc`/`cl.exe`/LTO 慢编译，聚焦极速静态分析、依赖收集与并行打包。
 - **双启动器支持（控制台 + Windows GUI 无黑窗）**：
   - `fast-onepack-stub`（控制台子系统）与 `fast-onepack-stubw.exe`（Windows `windows_subsystem = "windows"`，通过 `--windowed` 启用，无控制台弹窗，分离模式下自动兜底空 `stdout`/`stderr`）；
-  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`）；`3.14+`（含无 GIL）采用不透明 PEP 741 `PyInitConfig` 初始化，`3.10`–`3.13` 采用 `PyPreConfig`/`PyConfig`，完全移除 7 个已弃用全局初始化 API（`Py_SetProgramName`、`Py_SetPythonHome`、`PySys_SetArgvEx`、`Py_UTF8Mode`、`Py_NoSiteFlag`、`Py_NoUserSiteDirectory`、`Py_UnbufferedStdioFlag`），并由 **26 项** CI 矩阵（`rust` 含 `windows-11-arm`、`smoke` 含 macOS Python `3.11`–`3.13` Tkinter `.app` 冒烟测试、`smoke-py-versions`、`stub-musl-x64` `alpine:3.23`、`cross-pack-build`/`cross-pack-run` Windows → Linux x64 以及 `cross-pack-musl-build`/`cross-pack-musl-run` Windows → Alpine `3.21`）与 **120** 个 Rust 单元测试覆盖（`v0.8.0` 已发布 **8** 个平台归档 + `SHA256SUMS`，共 **9** 个资产，含 `alpine:3.23` 构建的 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl`）；任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
+  - 启动器通过 `libloading` 动态加载 `python3XX(t).dll` / `libpython3.XX(t).so` / `libpython3.XX(t).dylib`，支持 Python **`3.10`–`3.15`** 与无 GIL **`3.14t`/`3.15t`**（适配 `3.10`/`3.11–3.12`/`3.13+` 的 `struct _frozen` 布局；`3.10` 自动使用 PBS 回退标签 `20261009` 并额外冻结 `abc`/`codecs`/`io`；`3.14t`/`3.15t` 通过独立缓存、`Py_GIL_DISABLED` `PyModuleDef` 布局及 `PyUnstable_Module_SetGIL` 保持 GIL 关闭，且 `--venv` 会自动识别 `Py_GIL_DISABLED`）；`3.14+`（含无 GIL）采用不透明 PEP 741 `PyInitConfig` 初始化，`3.10`–`3.13` 采用 `PyPreConfig`/`PyConfig`，完全移除 7 个已弃用全局初始化 API（`Py_SetProgramName`、`Py_SetPythonHome`、`PySys_SetArgvEx`、`Py_UTF8Mode`、`Py_NoSiteFlag`、`Py_NoUserSiteDirectory`、`Py_UnbufferedStdioFlag`），并由 **31 项** CI 矩阵（`rust` 含 `windows-11-arm`、`gui` 覆盖 `ubuntu-latest`/`ubuntu-24.04-arm`/`windows-latest`/`windows-11-arm`/`macos-latest`、`smoke` 含 macOS Python `3.11`–`3.13` Tkinter `.app` 冒烟测试、`smoke-py-versions`、`stub-musl-x64` `alpine:3.23`、`cross-pack-build`/`cross-pack-run` Windows → Linux x64 以及 `cross-pack-musl-build`/`cross-pack-musl-run` Windows → Alpine `3.21`）与 **132** 个 Rust 单元测试（**121** 非 GUI + **11** GUI）覆盖（`v0.8.0` 已发布 **8** 个平台归档 + `SHA256SUMS`，共 **9** 个资产；下个版本将新增 **6** 个桌面 GUI 归档，共 **14** 个归档 + `SHA256SUMS` = **15** 个资产）；任务管理器与 `ps` 中主进程及 Worker 进程名均为应用本身。
 - **零 `python3XX.zip`、零 `sitecustomize`、业务与标准库零 `.py`/`.pyc` 落盘**：
   - 所有标准库、依赖及业务 `.pyc` 字节码统一以 **`zstd`** 压缩保存在 `FOPK` 归档内，且 `FOPK` 清单 JSON 本身采用 `zstd` 压缩（`FOPK\x01\x01\x00\x00`，向后兼容旧版未压缩 `FOPK\x01\x00\x00\x00`，实测清单体积缩小 **86.2%–89.7%**）；
   - 启动前从 `FOPK` 解压 `encodings*` 注入 `PyImport_FrozenModules` 完成解释器冷启，并通过 `PyInitConfig_AddModule`（`3.14+`）/ `PyImport_AppendInittab`（`3.10`–`3.13`）注册纯 Rust 内置模块 `_fast_onepack` 在内存中直接解压加载（支持 PEP 420 命名空间包与混合 `.pyd`/`.so` 包）。启动路径不再预导入 `json` 或往返序列化完整清单（通过 `_fast_onepack.entry_info()` 直接读取入口元数据），复用单个 `zstd` `Decompressor`，并在 Windows 上基于清单 `.dll` 条目直接注册 `add_dll_directory`（替代每次热启 `os.walk(site/)`）。
@@ -24,6 +24,7 @@
 - **常用新增参数**：
   - `init [PATH]`（`--entry` / `--name` / `--kind <script|asgi|gui>` / `--force`）：自动探测入口、`asgi`/`gui`/`script` 类型、目录名、`.venv`、`requirements.txt` 与 `pyproject.toml`，生成严格匹配配置结构的带注释 `fast-onepack.toml`（未传 `--force` 时拒绝覆盖已有文件）；
   - `doctor [--json] [--target <TRIPLE>]`：纯本地检查 CLI 版本、目标三元组支持、缓存目录、已缓存 PBS 运行时与 stub、`uv`、`.venv` Python 版本与 ABI，以及宿主平台工具链（Windows `signtool.exe`/VC++ 运行库 DLL；Linux `appimagetool`/`docker`/`ldd`；macOS `codesign`/`xcrun`/`hdiutil`），支持 `[ok]`/`[warn]`/`[info]`/`[miss]` 或 `--json` 输出；
+  - `inspect <PATH> [--json]`：查看归档体积构成、条目分类与内容哈希（`--json` 输出结构化 JSON，供 `fast-onepack-gui` 调用）；
   - `--config <PATH>` / `--profile <NAME>`：指定配置文件并应用 `[profiles.<name>]` 覆盖配置；
   - `--windowed`（别名 `--noconsole`、`--gui`）/ `--console`：互斥切换无黑窗 GUI 与控制台子系统；
   - `--icon <PATH>`：Windows 写入 PE `.ico` 资源（`RT_ICON` / `RT_GROUP_ICON`），macOS `.app` 拷入 `.icns`；
@@ -66,6 +67,15 @@
 | `x86_64-unknown-linux-musl` | Python `3.12`，`--dep fastapi --dep pydantic --dep uvicorn --dep orjson --tar-gz` | CI `33s`（`cross-pack-musl-build`） | — | 动态 `ld-musl-x86_64.so.1` 启动器（`alpine:3.23`）+ `musllinux` wheel + `pydantic_core.libs`；**CI `cross-pack-musl-run` 在 `alpine:3.21` 实机通过**（`50585965218`，**26/26**：`apk add --no-cache curl libgcc`、`test -x`、`[fast-onepack-verify] ok: asgi app:app`、`GET /health` 与 `POST /items` 均 `200 OK`） |
 | `aarch64-apple-darwin` | Python `3.12`，`--dep fastapi --dep pydantic --dep uvicorn --macos-bundle --tar-gz` | `23.54s` | `15.65 MiB` `.app`（`.app.tar.gz` `14.96 MiB`） | Mach-O `CPU_TYPE_ARM64`、`853` 条目、`0` 侧车、不含 `pywin32`、`.app.tar.gz` 模式 `0o755`（`Contents/MacOS/xplat-mac`）/ `0o644`（`Info.plist`） |
 
+## 桌面端 GUI（`fast-onepack-gui`）
+
+可选跨平台桌面客户端位于 `crates/gui`，基于 `gpui-kit = "1.1.0"` 构建，直接调用 `fast-onepack` CLI（不依赖 `fast-onepack-*` crate、`zstd-sys`、`ureq` 或 `ring`，**CLI 与 `musl` 产物零膨胀**：`fast-onepack.exe` 保持 **`6.24 MiB`**，Windows 下 `fast-onepack-gui.exe` 为 **`23.04 MiB`**）。
+
+- **视觉与交互**：参考 `magpie` 的极简风格，默认 **浅色** 主题并支持实时 **浅/深色切换**；沉浸式无边框 **`42px`** 标题栏（Windows/Linux 自绘窗口控制按钮，macOS 预留交通灯间距）；可折叠侧边栏、`zh-CN`/`EN` 双语切换；渐进式披露（**`高级选项`** 默认折叠，展开后按 `通用`/`Windows`/`Linux`/`macOS` 标签页覆盖全部 `BuildConfig` 字段）。
+- **5 个可滚动视图**：**快速打包**、**项目配置**、**包检查器**（调用 `fast-onepack inspect --json`）、**环境诊断**（调用 `fast-onepack doctor --json`）与 **设置** 页面均支持完整纵向滚动，内置预设、实时构建日志流与取消操作。
+- **本地持久化**：设置与最近构建记录（最多 20 条）保存在 `<data_local>/fast-onepack/gui-settings.json` 与 `gui-history.json`。
+- **独立发布归档**：`release.yml` 在 CLI 与 `musl` 构建中排除 `fast-onepack-gui`，并单独构建 6 平台桌面归档（`fast-onepack-gui-<target>.{zip|tar.gz}`，覆盖 Windows/Linux-glibc/macOS `x86_64` 与 `aarch64`），下个版本共 **14** 个归档 + `SHA256SUMS`（**15** 个资产）。
+
 ## 常用命令
 
 ```powershell
@@ -105,10 +115,15 @@ Push-Location examples/tkinter_demo; ..\..\target\release\fast-onepack.exe build
 .\target\release\fast-onepack.exe doctor
 .\target\release\fast-onepack.exe doctor --json
 
-# 8. 查看归档结构与压缩率
+# 8. 查看归档结构与压缩率（支持 --json）
 .\target\release\fast-onepack.exe inspect dist\demo-api.exe
+.\target\release\fast-onepack.exe inspect --json dist\demo-api.exe
 
-# 9. 运行时与缓存管理
+# 9. 编译并启动可选桌面 GUI
+cargo build -p fast-onepack-gui --release
+.\target\release\fast-onepack-gui.exe
+
+# 10. 运行时与缓存管理
 .\target\release\fast-onepack.exe runtime fetch --python 3.12
 .\target\release\fast-onepack.exe runtime list
 .\target\release\fast-onepack.exe cache info
