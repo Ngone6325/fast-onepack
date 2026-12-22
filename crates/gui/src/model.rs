@@ -110,21 +110,6 @@ impl PackMode {
             PackMode::Onedir => "onedir",
         }
     }
-
-    pub fn from_index(ix: usize) -> Self {
-        if ix == 1 {
-            PackMode::Onedir
-        } else {
-            PackMode::Onefile
-        }
-    }
-
-    pub fn to_index(self) -> usize {
-        match self {
-            PackMode::Onefile => 0,
-            PackMode::Onedir => 1,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,23 +117,6 @@ pub enum DepsMode {
     #[default]
     Venv,
     Uv,
-}
-
-impl DepsMode {
-    pub fn from_index(ix: usize) -> Self {
-        if ix == 1 {
-            DepsMode::Uv
-        } else {
-            DepsMode::Venv
-        }
-    }
-
-    pub fn to_index(self) -> usize {
-        match self {
-            DepsMode::Venv => 0,
-            DepsMode::Uv => 1,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -409,7 +377,7 @@ impl BuildForm {
         }
     }
 
-    fn effective_app_name(&self) -> String {
+    pub fn effective_app_name(&self) -> String {
         let trimmed = self.name.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -422,6 +390,59 @@ impl BuildForm {
             return stem.to_string();
         }
         "app".to_string()
+    }
+}
+
+/// Return a concise framework/kind label for the entry-file badge.
+pub fn detect_entry_tag(form: &BuildForm, file_hint: Option<&'static str>) -> &'static str {
+    if let Some(tag) = file_hint {
+        return tag;
+    }
+    if form.entry_kind == EntryKind::Asgi {
+        return "ASGI";
+    }
+    if form.windowed {
+        return "GUI";
+    }
+    if form.console {
+        return "CLI";
+    }
+    if form.entry_kind == EntryKind::Module {
+        return "Module";
+    }
+    if !form.entry_file.trim().is_empty() {
+        return "Script";
+    }
+    "Auto"
+}
+
+/// Inspect up to the first 8 KiB of an entry Python file to infer a framework badge.
+pub fn sniff_entry_framework(entry_file: &str) -> Option<&'static str> {
+    let trimmed = entry_file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_file() {
+        return None;
+    }
+    use std::io::Read as _;
+    let mut buf = [0u8; 8192];
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    if text.contains("FastAPI") || text.contains("fastapi") {
+        Some("FastAPI")
+    } else if text.contains("PySide6") || text.contains("PyQt6") || text.contains("PyQt5") {
+        Some("Qt GUI")
+    } else if text.contains("tkinter") || text.contains("customtkinter") {
+        Some("GUI")
+    } else if text.contains("Flask") || text.contains("flask") {
+        Some("Flask")
+    } else if text.contains("argparse") || text.contains("typer") || text.contains("click") {
+        Some("CLI")
+    } else {
+        None
     }
 }
 
